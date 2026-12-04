@@ -24,7 +24,7 @@ from experiments.adaptive_innovation.analysis import (
     metrics,
     volumes,
 )
-from experiments.adaptive_innovation.run import FAST_LENGTHS, MODES, RESULTS, SEEDS
+from experiments.adaptive_innovation.run import MODES, RESULTS, SEEDS
 from showcase.weaving.report import GEN, SERIES, STATIC, THEMES
 
 METHODS = [  # (key, label, run ids by seed, palette slot or None = reference ink)
@@ -90,9 +90,9 @@ def iterations_to_result(report: dict, frozen: dict) -> dict:
     """Per method: per seed (iterations, equivalent)."""
     by_run = {r["run"]: r for r in report["runs"]}
     out = {}
-    sweep = frozen.get("fast_sweep", {})
-    out["fast_sweep"] = {int(n): [(v["run"], v["equivalent"]) for v in s["verdicts"]]
-                         for n, s in sweep.items()}
+    for key in ("fast_sweep", "fast100_sweep"):
+        out[key] = {int(n): [(v["run"], v["equivalent"]) for v in s["verdicts"]]
+                    for n, s in frozen.get(key, {}).items()}
     for key, _, pattern, _ in METHODS:
         if pattern is None:
             continue
@@ -106,13 +106,14 @@ def fig_iterations(report, frozen, mode):
     res = iterations_to_result(report, frozen)
     fig, ax = _fig(7.0, 3.0)
     rows = [("MATSim default", res.get("reference", []), None),
-            ("MATSim fast", [], 0), ("Adaptive share", res.get("ashare", []), 1),
+            ("MATSim fast", "fast100_sweep", 0), ("MATSim fast, 5% tail", "fast_sweep", 0),
+            ("Adaptive share", res.get("ashare", []), 1),
             ("Adaptive per-agent", res.get("aagent", []), 2)]
-    best = frozen.get("fast_best_length")
     for y, (label, points, slot) in enumerate(rows[::-1]):
         c = color(slot, mode)
-        if label == "MATSim fast":
-            for n, verdicts in sorted(res["fast_sweep"].items()):
+        if isinstance(points, str):
+            best = frozen.get(points.replace("_sweep", "") + "_best_length")
+            for n, verdicts in sorted(res[points].items()):
                 ok = all(e for _, e in verdicts)
                 ax.scatter([n], [y], s=46, marker="o", facecolor=c if ok else "none",
                            edgecolor=c, linewidth=1.5, zorder=3)
@@ -125,6 +126,8 @@ def fig_iterations(report, frozen, mode):
                        linewidth=1.5, zorder=3)
         if points:
             ns = [n for n, _ in points]
+            if label == "MATSim default":
+                ns = [n for n, _ in points]
             ax.annotate(f"{np.mean(ns):.0f}", (max(ns), y), xytext=(8, -3),
                         textcoords="offset points", color=th["text"], fontsize=7.5)
     ax.set_yticks(range(len(rows)))
@@ -141,6 +144,15 @@ def fig_iterations(report, frozen, mode):
 
 # --------------------------------------------------------------- figure 2
 
+def fast_length(frozen) -> int:
+    """The fast100 length shown: the shortest equivalent one, else the one
+    closest to the reference's score."""
+    if frozen.get("fast100_best_length"):
+        return frozen["fast100_best_length"]
+    sweep = frozen.get("fast100_sweep", {})
+    return int(min(sweep, key=lambda n: np.mean([abs(v["diff"]["score"]) for v in sweep[n]["verdicts"]])))
+
+
 def fig_scores(frozen, mode):
     th = THEMES[mode]
     fig, ax = _fig()
@@ -148,9 +160,9 @@ def fig_scores(frozen, mode):
     ax.axhspan(mean - tol, mean + tol, color=th["muted"], alpha=0.15, lw=0)
     ax.text(1.2, mean + tol, " MATSim default, final ± tolerance", va="bottom", color=th["muted"],
             fontsize=7.5)
-    best = frozen.get("fast_best_length") or max(FAST_LENGTHS)
+    best = fast_length(frozen)
     series = [("MATSim default", "reference_s{s}", None, "--"),
-              (f"MATSim fast ({best})", f"fast_L{best}_s{{s}}", 0, "-"),
+              (f"MATSim fast ({best})", f"fast100_L{best}_s{{s}}", 0, "-"),
               ("Adaptive share", "ashare_s{s}", 1, "-"),
               ("Adaptive per-agent", "aagent_s{s}", 2, "-")]
     for label, pattern, slot, ls in series:
@@ -202,8 +214,8 @@ def fig_share(mode):
 
 def fig_gain_drift(frozen, mode):
     th = THEMES[mode]
-    best = frozen.get("fast_best_length") or max(FAST_LENGTHS)
-    runs = [("MATSim default", "reference_s1", 600), (f"MATSim fast ({best})", f"fast_L{best}_s1", best)]
+    best = fast_length(frozen)
+    runs = [("MATSim default (4%)", "reference_s1", 3000), (f"MATSim fast (30%, {best})", f"fast100_L{best}_s1", best)]
     fig, axes = _fig(7.0, 3.2, ncols=2, sharey=True)
     for ax, (title, r, xmax) in zip(axes, runs):
         if not done(r):
@@ -231,8 +243,8 @@ def fig_gain_drift(frozen, mode):
 def fig_final(report, frozen, mode):
     th = THEMES[mode]
     by_run = {r["run"]: r for r in report["runs"]}
-    best = frozen.get("fast_best_length") or max(FAST_LENGTHS)
-    groups = [("MATSim default", "reference_s{s}", None), (f"MATSim fast ({best})", f"fast_L{best}_s{{s}}", 0),
+    best = fast_length(frozen)
+    groups = [("MATSim default", "reference_s{s}", None), (f"MATSim fast ({best})", f"fast100_L{best}_s{{s}}", 0),
               ("Adaptive share", "ashare_s{s}", 1), ("Adaptive per-agent", "aagent_s{s}", 2)]
     fig, axes = _fig(7.0, 3.0, ncols=len(MODES) + 1)
     for j, m in enumerate(MODES):
@@ -300,12 +312,16 @@ def tables(report, frozen) -> None:
 
     ref = res.get("reference", [])
     lines.append(f"| MATSim default | {', '.join(f'{n:,}' for n, _ in ref)} | reference | {wall('reference_s{s}')} |")
-    best = frozen.get("fast_best_length")
+    best = frozen.get("fast100_best_length")
     if best:
         lines.append(f"| MATSim fast | {best:,} (shortest length equivalent for every seed) | "
-                     f"{sum(e for _, e in res['fast_sweep'][best])}/3 | {wall(f'fast_L{best}_s{{s}}')} |")
+                     f"{sum(e for _, e in res['fast100_sweep'][best])}/3 | {wall(f'fast100_L{best}_s{{s}}')} |")
     else:
-        lines.append("| MATSim fast | no swept length equivalent for every seed | - | - |")
+        n_eq = sum(e for v in res["fast100_sweep"].values() for _, e in v)
+        n_all = sum(len(v) for v in res["fast100_sweep"].values())
+        lengths = ", ".join(f"{n:,}" for n in sorted(res["fast100_sweep"]))
+        lines.append(f"| MATSim fast | none of {lengths} equivalent for every seed | "
+                     f"{n_eq}/{n_all} runs | - |")
     for key, label in (("ashare", "Adaptive share"), ("aagent", "Adaptive per-agent")):
         pts = res.get(key, [])
         if pts:
@@ -316,7 +332,7 @@ def tables(report, frozen) -> None:
     lines = ["| Run | Iterations | Score | Car | PT | Walk | Links GEH < 5 | Equivalent |",
              "|---|---|---|---|---|---|---|---|"]
     for r in report["runs"]:
-        if r["run"].startswith(("reference", "fast", "ashare", "aagent")) and "_g" not in r["run"]:
+        if r["run"].startswith(("reference", "fast100", "ashare", "aagent")) and "_g" not in r["run"]:
             lines.append(f"| `{r['run']}` | {r['iterations']:,} | {r['score']:.3f} | {r['share_car']:.3f} | "
                          f"{r['share_pt']:.3f} | {r['share_walk']:.3f} | {r['geh_share']:.1%} | "
                          f"{'yes' if r['equivalent'] else 'no'} |")

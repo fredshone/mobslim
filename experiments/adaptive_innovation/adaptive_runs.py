@@ -17,7 +17,9 @@ from mobslim.replanning.adaptive import (
 
 # frozen in Phase 2 (see PROGRESS.md); per scenario
 FROZEN = {
-    "siouxfalls": dict(target=None, epsilon=None, max_iterations=1000),
+    # basis: the reference (no fast100 length equivalent for every seed);
+    # target = EMA gain/drift at it. 1,450, epsilon = EMA gain at it. 2,900
+    "siouxfalls": dict(target=0.2428, epsilon=0.00039, max_iterations=1000),
     "multimodal": dict(target=0.8, epsilon=0.01, max_iterations=300),
     "modeonly": dict(target=0.8, epsilon=0.01, max_iterations=300),
 }
