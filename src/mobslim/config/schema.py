@@ -168,6 +168,16 @@ STRATEGIES: dict[str, Section] = {
                     matsim="changeMode.modes"),
         ignore_car_availability=Param("bool", True, "false: respect persons.car_availability",
                                       matsim="changeMode.ignoreCarAvailability")),
+    "subtour_mode_choice": _strategy(
+        modes=Param("strlist", REQUIRED, "modes to choose from (at least two)",
+                    matsim="subtourModeChoice.modes"),
+        chain_based_modes=Param("strlist", ["car"], "modes whose vehicle must return home",
+                                matsim="subtourModeChoice.chainBasedModes"),
+        consider_car_availability=Param("bool", False, "true: respect persons.car_availability",
+                                        matsim="subtourModeChoice.considerCarAvailability"),
+        proba_single_trip=Param("float", 0.0, "probability of changing one trip instead",
+                                min=0,
+                                matsim="subtourModeChoice.probaForRandomSingleTripMode")),
 }
 STRATEGY_DOCS = {
     "change_exp_beta": "switch plans by score differences (MATSim ChangeExpBeta)",
@@ -178,6 +188,7 @@ STRATEGY_DOCS = {
     "reroute": "copy a random plan and reroute it (ReRoute)",
     "time_allocation_mutator": "copy a random plan, mutate end times, reroute",
     "change_trip_mode": "copy a random plan, change its mode, reroute (ChangeTripMode)",
+    "subtour_mode_choice": "copy a random plan, change one subtour's mode, reroute (SubtourModeChoice)",
 }
 
 DEFAULT_STRATEGY_SET = [

@@ -386,6 +386,7 @@ def strategy_manager(cfg: MatsimConfig):
         RandomSelector,
         Reroute,
         StrategyManager,
+        SubtourModeChoice,
         TimeAllocationMutator,
     )
 
@@ -399,6 +400,7 @@ def strategy_manager(cfg: MatsimConfig):
     tam_range = float(parse_time(tam)) if ":" in tam else float(tam)  # seconds
     modes = (cfg.get("changeMode", "modes") or "car,pt").split(",")
     ignore_car = cfg.get("changeMode", "ignoreCarAvailability", "true") != "false"
+    smc = subtour_mode_choice(cfg)
 
     def innovate(*modules):
         return PlanStrategy(RandomSelector(), [*modules, Reroute()])
@@ -414,8 +416,10 @@ def strategy_manager(cfg: MatsimConfig):
         "TimeAllocationMutator_ReRoute": lambda: innovate(TimeAllocationMutator(tam_range)),
         "ChangeTripMode": lambda: innovate(ChangeTripMode(modes, ignore_car)),
         "ChangeLegMode": lambda: innovate(ChangeTripMode(modes, ignore_car)),
+        "SubtourModeChoice": lambda: innovate(SubtourModeChoice(**smc)),
     }
     chosen = []
+    disable_after = set()
     for ps in (module.findall("parameterset") if module is not None else ()):
         if ps.get("type") != "strategysettings":
             continue
@@ -427,9 +431,14 @@ def strategy_manager(cfg: MatsimConfig):
         if name not in builders:
             unsupported.append(f"replanning: strategy {name}")
             continue
-        if p.get("disableAfterIteration") not in (None, "", "-1"):
-            unsupported.append(f"replanning: {name}.disableAfterIteration")
-        chosen.append((weight, builders[name]()))
+        strategy = builders[name]()
+        after = p.get("disableAfterIteration")
+        if after not in (None, "", "-1"):
+            if strategy.is_innovative:
+                disable_after.add(int(after))
+            else:
+                unsupported.append(f"replanning: {name}.disableAfterIteration")
+        chosen.append((weight, strategy))
     if cfg.get("timeAllocationMutator", "mutationAffectsDuration", "true") != "true":
         unsupported.append("timeAllocationMutator.mutationAffectsDuration=false")
     for k in ("planSelectorForRemoval",):
@@ -442,11 +451,37 @@ def strategy_manager(cfg: MatsimConfig):
     disable_at = None
     if frac not in (None, "", "Infinity"):
         disable_at = first + int(float(frac) * (last - first))
+    # every innovative strategy off after the same iteration: innovation off
+    # from the next one (MATSim's disableAfterIteration is inclusive)
+    if len(disable_after) == 1:
+        at = disable_after.pop() + 1
+        disable_at = at if disable_at is None else min(disable_at, at)
+    elif disable_after:
+        unsupported.append("replanning: innovative strategies disabled after different iterations "
+                           f"({sorted(disable_after)}); using the earliest")
+        at = min(disable_after) + 1
+        disable_at = at if disable_at is None else min(disable_at, at)
     memory = int(top.get("maxAgentPlanMemorySize", "5"))
     if memory == 0:
         unsupported.append("replanning.maxAgentPlanMemorySize=0 (unlimited); using 1000")
         memory = 1000
     return StrategyManager(chosen, max_plans=memory, disable_innovation_at=disable_at), unsupported
+
+
+def subtour_mode_choice(cfg: MatsimConfig) -> dict:
+    """``subtourModeChoice`` module -> ``SubtourModeChoice`` keyword
+    arguments (MATSim's defaults where the config is silent)."""
+    def strlist(v):
+        return [m.strip() for m in v.split(",") if m.strip()]
+
+    return dict(
+        modes=strlist(cfg.get("subtourModeChoice", "modes") or "car,pt,bike,walk"),
+        chain_based_modes=strlist(cfg.get("subtourModeChoice", "chainBasedModes") or "car,bike"),
+        consider_car_availability=cfg.get("subtourModeChoice", "considerCarAvailability",
+                                          "false") == "true",
+        proba_single_trip=float(cfg.get("subtourModeChoice", "probaForRandomSingleTripMode",
+                                        "0") or 0),
+    )
 
 
 # ---------------------------------------------------------------- scenario

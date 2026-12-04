@@ -43,6 +43,7 @@ _STRATEGY_NAMES = {
     "TimeAllocationMutator": "time_allocation_mutator",
     "TimeAllocationMutator_ReRoute": "time_allocation_mutator",
     "ChangeTripMode": "change_trip_mode", "ChangeLegMode": "change_trip_mode",
+    "SubtourModeChoice": "subtour_mode_choice",
 }
 MODE_FIELDS_ORDER = tuple(SCORING_MODE.fields)
 ACT_FIELDS_ORDER = tuple(f for f in SCORING_ACTIVITY.fields if f != "zero_utility")
@@ -137,6 +138,9 @@ def _replanning(cfg: MatsimConfig, unsupported: list) -> tuple[dict, bool]:
         elif entry["name"] == "change_trip_mode":
             entry["modes"] = modes
             entry["ignore_car_availability"] = ignore_car
+        elif entry["name"] == "subtour_mode_choice":
+            from mobslim.config.matsim import subtour_mode_choice
+            entry.update(subtour_mode_choice(cfg))
         sub = p.get("subpopulation") or "default"
         sets.setdefault(sub, []).append(entry)
     for k in ("planSelectorForRemoval",):
@@ -160,7 +164,8 @@ def _replanning(cfg: MatsimConfig, unsupported: list) -> tuple[dict, bool]:
         rules = [{"when": _when(n), "set": n} for n in sets if n != default]
         out["strategy_set"] = {"default": default, "rules": rules} if rules else default
         out["strategy_sets"] = sets
-    respects = any(s["name"] == "change_trip_mode" and not s["ignore_car_availability"]
+    respects = any((s["name"] == "change_trip_mode" and not s["ignore_car_availability"])
+                   or (s["name"] == "subtour_mode_choice" and s["consider_car_availability"])
                    for ss in sets.values() for s in ss)
     return out, respects
 

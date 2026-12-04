@@ -3,6 +3,7 @@ from mobslim.replanning.modules import (
     ChangeTripMode,
     PlanInnovationModule,
     Reroute,
+    SubtourModeChoice,
     TimeAllocationMutator,
 )
 from mobslim.replanning.prepare import route_scenario
@@ -47,6 +48,7 @@ __all__ = [
     "Strategy",
     "PersonStrategyManager",
     "StrategyManager",
+    "SubtourModeChoice",
     "TimeAllocationMutator",
     "TransitRouterFactory",
     "VectorRunner",

@@ -352,6 +352,218 @@ class ChangeTripMode:
                            clear=changed)
 
 
+# --------------------------------------------------------- subtour mode choice
+
+def subtours(locations: Sequence) -> list[tuple[int, int]]:
+    """The closed subtours of a plan whose activities are at ``locations``
+    (one hashable per activity), as MATSim's
+    ``TripStructureUtils.getSubtoursFromTrips``: trip ``i`` goes from
+    ``locations[i]`` to ``locations[i + 1]``; a trip whose destination is the
+    origin of an earlier, not yet closed trip closes the subtour of the trips
+    from there to it. Each subtour is ``(first, end)``: trips ``first ..
+    end - 1``, including any subtours nested in it. In the order they close
+    (inner before outer). Trips that close no subtour are left out (MATSim's
+    unclosed root subtour, which ``fromSpecifiedModesToSpecifiedModes``
+    skips)."""
+    origins: list = []
+    out = []
+    for i in range(len(locations) - 1):
+        origins.append(locations[i])
+        dest = locations[i + 1]
+        for k in range(len(origins) - 1, -1, -1):  # lastIndexOf
+            if origins[k] is not None and origins[k] == dest:
+                out.append((k, i + 1))
+                for j in range(k, i + 1):
+                    origins[j] = None  # visited inside a closed subtour: no anchor
+                break
+    return out
+
+
+def subtour_choice_set(locations: Sequence, trip_modes: Sequence[str], modes: Sequence[str],
+                       chain_based: Sequence[str], permissible: Sequence[str],
+                       single_trip_modes: Optional[Sequence[str]] = None) -> list:
+    """MATSim's ``ChooseRandomLegModeForSubtour.determineChoiceSet`` with
+    ``behavior = fromSpecifiedModesToSpecifiedModes``: ``[(first, end,
+    mode)]``, every closed subtour (see :func:`subtours`) whose trips all use
+    one of ``modes``, with each mode it may switch to.
+
+    A subtour may switch only if it does not move a chain-based vehicle
+    (each chain-based mode it uses leaves from where it last arrives). It may
+    switch to any ``permissible`` mode other than its first trip's, a
+    chain-based one only if that vehicle is at the subtour's start: at the
+    first activity's location, or where the last trip with that mode before
+    the subtour ended. A one-trip subtour tests ``single_trip_modes``
+    (default: ``chain_based``) for that instead.
+    """
+    single = chain_based if single_trip_modes is None else single_trip_modes
+    chain = set(chain_based)
+    home = locations[0]
+    known = set(modes)
+    out = []
+    for first, end in subtours(locations):
+        trips = range(first, end)
+        if any(trip_modes[t] not in known for t in trips):
+            continue
+        start = locations[first]
+        usable_chain = set()
+        for m in (single if end - first == 1 else chain_based):
+            vehicle = home
+            for t in range(first - 1, -1, -1):
+                if trip_modes[t] == m:
+                    vehicle = locations[t + 1]
+                    break
+            if vehicle == start:
+                usable_chain.add(m)
+        usable = []
+        if _mass_conserving(locations, trip_modes, first, end, chain_based):
+            usable = [m for m in permissible if m not in chain or m in usable_chain]
+        current = trip_modes[first]
+        out.extend((first, end, m) for m in usable if m != current)
+    return out
+
+
+def _mass_conserving(locations, trip_modes, first: int, end: int, chain_based) -> bool:
+    """Each chain-based mode the subtour uses leaves from where it last arrives."""
+    for m in chain_based:
+        used = [t for t in range(first, end) if trip_modes[t] == m]
+        if used and locations[used[0]] != locations[used[-1] + 1]:
+            return False
+    return True
+
+
+class SubtourModeChoice:
+    """MATSim's ``SubtourModeChoice`` (``ChooseRandomLegModeForSubtour``,
+    behaviour ``fromSpecifiedModesToSpecifiedModes``): pick one closed
+    subtour and one mode it may switch to (see :func:`subtour_choice_set`),
+    uniformly among all such pairs, and set every trip of the subtour that
+    uses one of ``modes`` to it. Routes of changed legs are dropped; put
+    :class:`Reroute` after it.
+
+    An activity's location is its coordinates, else its link, else its node
+    (MATSim: its facility, else its link). With
+    ``consider_car_availability``, ``car_mode`` is not permissible for
+    persons without a car (as :class:`ChangeTripMode`). With probability
+    ``proba_single_trip`` (and at least two non-chain-based ``modes``, and
+    some trip not chain-based), one random trip using a non-chain-based mode
+    switches to another non-chain-based mode instead (MATSim's
+    ``probaForRandomSingleTripMode``).
+
+    One trip is one leg here (mobslim has no stage activities).
+    """
+
+    def __init__(self, modes: Sequence[str], chain_based_modes: Sequence[str] = ("car",),
+                 consider_car_availability: bool = False, proba_single_trip: float = 0.0,
+                 car_mode: str = "car", availability_attribute: Optional[str] = None,
+                 single_trip_subtour_modes: Optional[Sequence[str]] = None):
+        if len(modes) < 2:
+            raise ValueError("SubtourModeChoice needs at least two modes.")
+        if not 0 <= proba_single_trip <= 1:
+            raise ValueError("proba_single_trip must be in [0, 1].")
+        self.modes = tuple(modes)
+        self.chain_based_modes = tuple(chain_based_modes)
+        self.consider_car_availability = consider_car_availability
+        self.proba_single_trip = proba_single_trip
+        self.car_mode = car_mode
+        self.availability_attribute = availability_attribute
+        self.single_trip_subtour_modes = (None if single_trip_subtour_modes is None
+                                          else tuple(single_trip_subtour_modes))
+        self._non_chain = tuple(m for m in self.modes if m not in self.chain_based_modes)
+        self._availability = ChangeTripMode(("_a", "_b"), car_mode=car_mode,
+                                            availability_attribute=availability_attribute)
+
+    def _permissible(self, no_car: bool) -> tuple:
+        if no_car:
+            return tuple(m for m in self.modes if m != self.car_mode)
+        return self.modes
+
+    def new_modes(self, locations: Sequence, trip_modes: Sequence[str], no_car: bool,
+                  u_single: float, u_pick: float, u_mode: float) -> Optional[list]:
+        """The plan's trip modes after the change (``None``: unchanged), from
+        three uniform draws: single-trip-or-subtour, which candidate (or
+        trip), which mode (single trip only)."""
+        if not trip_modes:
+            return None
+        nc = self._non_chain
+        if (self.proba_single_trip > 0 and len(nc) >= 2 and u_single < self.proba_single_trip
+                and not all(m in self.chain_based_modes for m in trip_modes)):
+            trips = [t for t, m in enumerate(trip_modes) if m in nc]
+            t = trips[min(int(u_pick * len(trips)), len(trips) - 1)]
+            others = [m for m in nc if m != trip_modes[t]]
+            out = list(trip_modes)
+            out[t] = others[min(int(u_mode * len(others)), len(others) - 1)]
+            return out
+        choices = subtour_choice_set(locations, trip_modes, self.modes, self.chain_based_modes,
+                                     self._permissible(no_car), self.single_trip_subtour_modes)
+        if not choices:
+            return None
+        first, end, mode = choices[min(int(u_pick * len(choices)), len(choices) - 1)]
+        out = list(trip_modes)
+        for t in range(first, end):
+            if out[t] in self.modes:
+                out[t] = mode
+        return out
+
+    def mutate(self, plan: Plan, ctx: ReplanningContext, rng: Random) -> Plan:
+        acts, legs = plan.activities, plan.legs
+        if not legs:
+            return plan
+        no_car = (self.consider_car_availability and ctx.attributes is not None
+                  and self._availability._car_unavailable(ctx))
+        locations = [_location(a.x, a.y, a.link, a.node) for a in acts]
+        new = self.new_modes(locations, [leg.mode for leg in legs], no_car,
+                             rng.random(), rng.random(), rng.random())
+        if new is None:
+            return plan
+        elements = list(plan.elements)
+        for k, mode in enumerate(new):
+            if mode != legs[k].mode:
+                elements[2 * k + 1] = Leg(mode)
+        return plan.with_elements(elements)
+
+    def mutate_batch(self, batch: PlanBatch, persons, ctx: ReplanningContext, rng) -> PlanBatch:
+        persons = np.asarray(persons, dtype=np.int64)
+        n = batch.n_plans
+        u = rng.random((n, 3))
+        if not batch.n_legs:
+            return batch
+        no_car = np.zeros(n, dtype=bool)
+        if self.consider_car_availability and ctx.attributes is not None:
+            no_car = self._availability._car_unavailable_many(ctx, persons)
+        modes = list(batch.modes)
+        for m in self.modes:
+            if m not in modes:
+                modes.append(m)
+        code = {m: i for i, m in enumerate(modes)}
+        xy = batch.act_xy.tolist()
+        link, node = batch.act_link.tolist(), batch.act_node.tolist()
+        act_off, leg_off = batch.act_offsets.tolist(), batch.leg_offsets.tolist()
+        leg_mode = batch.leg_mode.copy()
+        names = [modes[c] for c in batch.leg_mode.tolist()]
+        u_l, nc_l = u.tolist(), no_car.tolist()
+        for p in range(n):
+            a0, a1, l0, l1 = act_off[p], act_off[p + 1], leg_off[p], leg_off[p + 1]
+            if l1 == l0:
+                continue
+            locations = [_location(xy[a][0], xy[a][1], link[a], node[a]) for a in range(a0, a1)]
+            new = self.new_modes(locations, names[l0:l1], nc_l[p], *u_l[p])
+            if new is not None:
+                leg_mode[l0:l1] = [code[m] for m in new]
+        changed = leg_mode != batch.leg_mode
+        if not changed.any():
+            return batch
+        return _set_routes(replace(batch, modes=tuple(modes), leg_mode=leg_mode.astype(np.int32),
+                                   leg_travel_time=np.where(changed, np.nan, batch.leg_travel_time)),
+                           clear=changed)
+
+
+def _location(x, y, link, node):
+    """An activity's location for subtours: coordinates, else link, else node."""
+    if x is not None and y is not None and x == x and y == y:
+        return (float(x), float(y))
+    if link is not None and link >= 0:
+        return ("link", int(link))
+    return ("node", int(node))
+
 
 # ------------------------------------------------------------------ batches
 

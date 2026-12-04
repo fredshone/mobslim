@@ -764,6 +764,7 @@ def _strategy(s: dict):
         PlanStrategy,
         RandomSelector,
         Reroute,
+        SubtourModeChoice,
         TimeAllocationMutator,
     )
 
@@ -786,6 +787,11 @@ def _strategy(s: dict):
         return PlanStrategy(RandomSelector(), [
             ChangeTripMode(s["modes"], s["ignore_car_availability"],
                            availability_attribute=CAR_AVAILABILITY), Reroute()])
+    if name == "subtour_mode_choice":
+        return PlanStrategy(RandomSelector(), [
+            SubtourModeChoice(s["modes"], s["chain_based_modes"], s["consider_car_availability"],
+                              s["proba_single_trip"], availability_attribute=CAR_AVAILABILITY),
+            Reroute()])
     raise KeyError(name)  # pragma: no cover - the schema lists every name
 
 
