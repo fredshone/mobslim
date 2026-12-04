@@ -40,6 +40,9 @@ class IterationState:
     strand: Optional[int] = None
     # Weave: every strand's results this iteration (set after the mobsims)
     strands: Optional[list] = None
+    # set by a listener (by on_iteration_end) to end the run after this
+    # iteration: ControllerParams.iterations is then a maximum
+    stop: bool = False
 
     @property
     def experienced(self) -> Optional[list[ExperiencedPlan]]:
@@ -58,6 +61,11 @@ class ControllerListener:
     def on_after_replanning(self, state: IterationState) -> None: ...
     def on_before_mobsim(self, state: IterationState) -> None: ...
     def on_after_mobsim(self, state: IterationState) -> None: ...
+    def on_scored(self, state: IterationState, scores) -> None:
+        """The raw scores of the executed plans (one per person), before
+        they are written into plan memory: ``state.scenario``'s scores are
+        still those from before this iteration."""
+
     def on_scoring(self, state: IterationState) -> None: ...
     def on_iteration_end(self, state: IterationState) -> None: ...
     def on_shutdown(self, controller: "Controller") -> None: ...

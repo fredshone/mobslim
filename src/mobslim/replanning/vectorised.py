@@ -32,6 +32,8 @@ that drew it; everyone else stays vectorised.
 
 from __future__ import annotations
 
+from typing import Optional
+
 import numpy as np
 
 from mobslim.planbatch import PlanBatch
@@ -108,21 +110,40 @@ class VectorRunner:
 
     def __init__(self, batch_routing: bool = True):
         self.batch_routing = batch_routing
+        # what the last run did, per person (for listeners measuring
+        # innovation): the strategy (a code into last_strategy_names) and,
+        # for innovations, the score of the plan copied (NaN otherwise)
+        self.last_choice: Optional[np.ndarray] = None
+        self.last_strategy_names: tuple[str, ...] = ()
+        self.last_innovative: tuple[bool, ...] = ()
+        self.last_source_score: Optional[np.ndarray] = None
 
     def run(self, population: Population, manager, ctx: ReplanningContext, seed: int) -> Population:
         n = len(population)
         if n == 0:
             return population
-        split = manager_split(manager, n)
-        if split is None:  # some other manager: the per-person path
-            from mobslim.replanning.runners import SerialRunner
-
-            return SerialRunner(self.batch_routing).run(population, manager, ctx, seed)
-        managers, codes = split
         it = ctx.iteration
         rng = replanning_rng(seed, it)
-        u = rng.random(n)  # strategy choice
-        groups = _choose(managers, codes, np.arange(n), u, lambda m: m._table(it)[0])
+        chooser = getattr(manager, "choose_many", None)
+        if chooser is not None:
+            # a policy that picks each person's strategy (an index into
+            # manager.base.strategies) instead of the uniform draw
+            base = manager.base
+            choice = np.asarray(chooser(it, rng, n, population), dtype=np.int64)
+            groups = [(base, s, np.flatnonzero(choice == k))
+                      for k, (_, s) in enumerate(base.strategies)]
+            groups = [g for g in groups if len(g[2])]
+        else:
+            split = manager_split(manager, n)
+            if split is None:  # some other manager: the per-person path
+                from mobslim.replanning.runners import SerialRunner
+
+                self.last_choice = None
+                return SerialRunner(self.batch_routing).run(population, manager, ctx, seed)
+            managers, codes = split
+            u = rng.random(n)  # strategy choice
+            groups = _choose(managers, codes, np.arange(n), u, lambda m: m._table(it)[0])
+        self._record_choice(groups, n)
 
         vector = [g for g in groups if _vectorisable(g[0], g[1])]
         fallback = [g for g in groups if not _vectorisable(g[0], g[1])]
@@ -141,6 +162,7 @@ class VectorRunner:
             tables.selected[rows] = slots
             if strategy.is_innovative:
                 sources = tables.plan_ids[rows, tables.selected[rows]].astype(np.int64)
+                self.last_source_score[rows] = tables.scores[rows, tables.selected[rows]]
                 innovations.append((strategy, rows, sources))
                 new_slot = tables.n_plans[rows]
                 tables.plan_ids[rows, new_slot] = np.arange(next_row, next_row + len(rows))
@@ -158,6 +180,23 @@ class VectorRunner:
         if fallback:
             result = self._per_person(result, fallback, ctx, seed)
         return result
+
+    def _record_choice(self, groups, n: int) -> None:
+        """``last_choice`` etc. from the ``(manager, strategy, rows)`` groups;
+        strategies are told apart by name."""
+        names: dict[str, int] = {}
+        innovative: list[bool] = []
+        choice = np.full(n, -1, dtype=np.int16)
+        for _, strategy, rows in groups:
+            name = getattr(strategy, "name", type(strategy).__name__)
+            if name not in names:
+                names[name] = len(names)
+                innovative.append(bool(strategy.is_innovative))
+            choice[rows] = names[name]
+        self.last_choice = choice
+        self.last_strategy_names = tuple(names)
+        self.last_innovative = tuple(innovative)
+        self.last_source_score = np.full(n, np.nan)
 
     # -- the two halves of replanning, for callers that schedule them (Weave) --
     def select(self, population: Population, manager, ctx: ReplanningContext,

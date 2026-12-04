@@ -5,7 +5,7 @@ Each iteration::
     iteration_start
     replanning           (from iteration 1)   -> after_replanning
     mobsim               (-> trajectories, events -> handlers) -> before_mobsim / after_mobsim
-    scoring              (trajectories -> scores) -> scoring
+    scoring              (trajectories -> scores) -> scored (raw scores) / scoring
     travel-time learning, metrics (from trajectories) -> iteration_end
 
 Every stage is a pluggable component behind a small interface:
@@ -341,6 +341,12 @@ class Controller:
                 self._notify("on_after_mobsim", state)
 
                 scores = score_all(self.scorer, trajectories, scenario.population.attributes)
+                # raw scores, before they enter plan memory (state.scenario
+                # still holds the scores from before this iteration)
+                for listener in self.listeners:
+                    hook = getattr(listener, "on_scored", None)
+                    if hook is not None:
+                        hook(state, scores)
                 scenario = state.scenario = scenario.with_population(
                     apply_scores(scenario.population, scores, cfg.learning_rate)
                 )
@@ -353,6 +359,8 @@ class Controller:
                 self.metrics.append(state.metrics)
                 self._notify("on_iteration_end", state)
                 del trajectories  # free before the next iteration (listeners keep ``state``)
+                if state.stop:  # a listener ended the run (iterations is then a maximum)
+                    break
         finally:
             self.runner.close()
             self._notify("on_shutdown", self)

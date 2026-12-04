@@ -1,0 +1,337 @@
+"""Measuring innovation: how much new plans gain, how much old plans drift.
+
+After the mobsim has scored this iteration's executed plans, and before the
+scores are written into plan memory, each person is one of:
+
+* an **innovator**: they executed a new plan (unscored until now). Its
+  **gain** is ``max(0, new - best_before)``, how much it beat the best plan
+  they had (``NaN`` if they had no scored plan);
+* a **re-runner**: they executed a plan they had already scored. Its
+  **drift** is ``new - old``, how much that plan's score moved since it
+  was last scored (other agents' changes, and simulation noise).
+
+:func:`measure` computes both from the population (before the new scores),
+the raw scores and what the :class:`~mobslim.replanning.VectorRunner` chose.
+:class:`InnovationStatsListener` records them per iteration (with timings,
+scores, mode shares and link volumes) and writes the files described in
+``experiments/adaptive_innovation/PLAN.md`` (section 7).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Sequence
+
+import numpy as np
+
+from mobslim.listeners import ControllerListener, IterationState
+
+
+@dataclass
+class InnovationSample:
+    """One iteration's innovation and drift, per person."""
+
+    choice: np.ndarray  # int16: strategy code (into names), -1: no replanning
+    names: tuple  # strategy names
+    innovative: tuple  # per strategy: does it create plans?
+    innovated: np.ndarray  # bool: executed a new plan
+    best_before: np.ndarray  # float: best score among their other plans (NaN: none)
+    source_score: np.ndarray  # float: score of the plan the new one was copied from
+    new_score: np.ndarray  # float: this iteration's raw score
+    rerun: np.ndarray  # bool: executed an already-scored plan
+    drift: np.ndarray  # float: new - old for re-runners (NaN otherwise)
+
+    @property
+    def gain(self) -> np.ndarray:
+        """``max(0, new - best_before)`` for innovators with a scored plan, else NaN."""
+        g = np.maximum(0.0, self.new_score - self.best_before)
+        return np.where(self.innovated & ~np.isnan(self.best_before), g, np.nan)
+
+    def strategy_rows(self, k: int) -> np.ndarray:
+        """Innovators of strategy ``k`` with a scored plan to compare with."""
+        return np.flatnonzero((self.choice == k) & self.innovated & ~np.isnan(self.best_before))
+
+
+def measure(population, raw_scores, runner=None) -> InnovationSample:
+    """Gain and drift (see the module docs). ``population``: after
+    replanning, before this iteration's scores; ``runner``: the
+    :class:`~mobslim.replanning.VectorRunner` that replanned (``None``, or
+    one that didn't record its choices: everyone counts as not replanned)."""
+    n = len(population)
+    raw = np.asarray(raw_scores, dtype=float)
+    scores = population.scores
+    rows = np.arange(n)
+    sel = population.selected.astype(np.int64)
+    old = scores[rows, sel] if n else np.zeros(0)
+    others = scores.copy()
+    if n:
+        others[rows, sel] = np.nan
+    with np.errstate(all="ignore"):
+        has_other = ~np.isnan(others).all(axis=1) if others.shape[1] else np.zeros(n, bool)
+        best_before = np.full(n, np.nan)
+        if has_other.any():
+            best_before[has_other] = np.nanmax(others[has_other], axis=1)
+    choice = getattr(runner, "last_choice", None)
+    if choice is None or len(choice) != n:
+        choice = np.full(n, -1, dtype=np.int16)
+        names, innovative = (), ()
+        source = np.full(n, np.nan)
+    else:
+        names, innovative = runner.last_strategy_names, runner.last_innovative
+        source = runner.last_source_score
+    innov_code = np.array([bool(x) for x in innovative] + [False], dtype=bool)
+    innovated = np.isnan(old) & innov_code[np.where(choice >= 0, choice, len(innovative))]
+    rerun = ~np.isnan(old)
+    drift = np.where(rerun, raw - old, np.nan)
+    return InnovationSample(choice, tuple(names), tuple(innovative), innovated, best_before,
+                            source, raw, rerun, drift)
+
+
+def winsorized_mean(values, upper: float = 0.95) -> float:
+    """Mean with values above the ``upper`` quantile clipped to it (robust to
+    a few lucky scores; unlike the median, not 0 when most gains are 0)."""
+    v = np.asarray(values, dtype=float)
+    v = v[~np.isnan(v)]
+    if not len(v):
+        return float("nan")
+    return float(np.minimum(v, np.quantile(v, upper)).mean())
+
+
+def link_volumes(trajectories, n_links: int, modes=("car",)) -> np.ndarray:
+    """Vehicles entering each link in the day, from the legs of ``modes``
+    (the links each leg got through; a whole route for legs that arrived if
+    the mobsim didn't say)."""
+    b = trajectories.plans
+    lens = np.diff(b.route_offsets)
+    if trajectories.leg_entered is not None:
+        entered = np.asarray(trajectories.leg_entered, dtype=np.int64)
+    else:
+        entered = np.where(~np.isnan(trajectories.leg_arrival), lens, 0)
+    take = np.where(b.mode_legs(set(modes)), np.minimum(entered, lens), 0).astype(np.int64)
+    total = int(take.sum())
+    if not total:
+        return np.zeros(n_links)
+    leg = np.repeat(np.arange(b.n_legs), take)
+    pos = np.arange(total) - np.repeat(np.cumsum(take) - take, take)
+    links = b.route_links[b.route_offsets[:-1][leg] + pos]
+    return np.bincount(links, minlength=n_links).astype(float)
+
+
+def mode_shares(metrics: dict, modes: Sequence[str]) -> dict:
+    """Share of legs (= trips) by mode, from an iteration's metrics row."""
+    counts = {m: metrics.get(f"{m}_legs", 0) for m in modes}
+    total = sum(counts.values())
+    return {m: (c / total if total else float("nan")) for m, c in counts.items()}
+
+
+class InnovationStatsListener(ControllerListener):
+    """Records gain, drift, scores, mode shares and timings every iteration.
+
+    Writes into ``output_dir``:
+
+    * ``metrics.parquet``: one row per iteration (rewritten every
+      ``flush_every`` iterations, and at the end);
+    * ``innovations.parquet``: one row per innovation (``iteration, person,
+      strategy, best_before, source_score, new_score, improved,
+      became_best``), for every iteration below ``log_all_until`` and every
+      ``log_every``-th after it (disk space);
+    * ``final_state.parquet``: per link, the car volume of the last iteration
+      and its mean over the last ``final_window`` iterations;
+    * ``final_summary.json``: the last iteration's and the last
+      ``final_window`` iterations' mean executed score and mode shares.
+
+    ``share`` and ``phase`` columns come from ``policy`` (anything with
+    ``share`` and ``phase`` attributes, e.g. an adaptive learner), else
+    from the strategy weights.
+    """
+
+    def __init__(self, output_dir, modes: Sequence[str] = ("car", "pt", "walk"),
+                 policy=None, log_all_until: int = 50, log_every: int = 25,
+                 final_window: int = 10, flush_every: int = 50):
+        self.output_dir = Path(output_dir)
+        self.modes = tuple(modes)
+        self.policy = policy
+        self.log_all_until = log_all_until
+        self.log_every = log_every
+        self.final_window = final_window
+        self.flush_every = flush_every
+        self.rows: list[dict] = []
+        self.sample: Optional[InnovationSample] = None
+        self._writer = None
+        self._volumes: deque = deque(maxlen=final_window)
+        self._shares: deque = deque(maxlen=final_window)
+        self._scores: deque = deque(maxlen=final_window)
+        self._prev_tt = None
+        self._t: dict = {}
+        self.controller = None
+        self.started = time.perf_counter()
+
+    # -- timing ------------------------------------------------------------
+    def on_startup(self, controller) -> None:
+        self.controller = controller
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.started = time.perf_counter()
+
+    def on_iteration_start(self, state: IterationState) -> None:
+        self._t = {"start": time.perf_counter()}
+        self.sample = None
+
+    def on_after_replanning(self, state: IterationState) -> None:
+        self._t["replanned"] = time.perf_counter()
+
+    def on_before_mobsim(self, state: IterationState) -> None:
+        self._t["sim_start"] = time.perf_counter()
+
+    def on_after_mobsim(self, state: IterationState) -> None:
+        self._t["sim_end"] = time.perf_counter()
+
+    # -- measuring -----------------------------------------------------------
+    def on_scored(self, state: IterationState, scores) -> None:
+        runner = self.controller.runner if (self.controller is not None and state.iteration > 0) else None
+        self.sample = measure(state.scenario.population, scores, runner)
+
+    def on_iteration_end(self, state: IterationState) -> None:
+        t = self._t
+        m = state.metrics
+        s = self.sample
+        row = {"iteration": state.iteration}
+        share, phase = self._share_phase(state, s)
+        row["share"], row["phase"] = share, phase
+        if s is not None:
+            gain = s.gain
+            for k, name in enumerate(s.names):
+                if not s.innovative[k]:
+                    continue
+                key = _short(name)
+                rows = s.strategy_rows(k)
+                g = gain[rows]
+                row[f"{key}_n"] = int(((s.choice == k) & s.innovated).sum())
+                imp = s.new_score[rows] > s.source_score[rows]
+                row[f"{key}_improved_share"] = float(imp.mean()) if len(rows) else np.nan
+                row[f"{key}_best_share"] = float((g > 0).mean()) if len(rows) else np.nan
+                row[f"{key}_gain_median"] = float(np.median(g)) if len(rows) else np.nan
+                row[f"{key}_gain_mean"] = float(g.mean()) if len(rows) else np.nan
+            all_g = gain[~np.isnan(gain)]
+            row["innovators"] = int(s.innovated.sum())
+            row["gain_median"] = float(np.median(all_g)) if len(all_g) else np.nan
+            row["gain_mean"] = float(all_g.mean()) if len(all_g) else np.nan
+            row["gain_wmean"] = winsorized_mean(all_g)
+            d = s.drift[s.rerun]
+            row["reruns"] = int(len(d))
+            row["drift_abs_mean"] = float(np.abs(d).mean()) if len(d) else np.nan
+            row["drift_mean"] = float(d.mean()) if len(d) else np.nan
+            row["drift_sd"] = float(d.std()) if len(d) > 1 else np.nan
+            self._log_innovations(state.iteration, s)
+        tt = state.travel_time.times if state.travel_time is not None else None
+        if tt is not None and self._prev_tt is not None and self._prev_tt.shape == tt.shape:
+            prev = self._prev_tt
+            ok = np.isfinite(tt) & np.isfinite(prev)
+            row["link_tt_rel_change"] = float(np.abs(tt[ok] - prev[ok]).sum() / max(prev[ok].sum(), 1e-9))
+        else:
+            row["link_tt_rel_change"] = np.nan
+        self._prev_tt = None if tt is None else np.array(tt, copy=True)
+        row["score_exec_mean"] = m.get("score_executed", np.nan)
+        row["score_best_mean"] = m.get("score_best", np.nan)
+        row["stuck"] = m.get("stuck", 0)
+        shares = mode_shares(m, self.modes)
+        for mode, v in shares.items():
+            row[f"mode_share_{mode}"] = v
+        row["sim_s"] = t.get("sim_end", np.nan) - t.get("sim_start", np.nan)
+        row["replan_s"] = t.get("replanned", t["start"]) - t["start"]
+        row["iteration_s"] = time.perf_counter() - t["start"]
+        row["elapsed_s"] = time.perf_counter() - self.started
+        self.rows.append(row)
+        if state.trajectories is not None:
+            self._volumes.append(link_volumes(state.trajectories, state.scenario.network.n_links))
+        self._shares.append(shares)
+        self._scores.append(row["score_exec_mean"])
+        if self.flush_every and len(self.rows) % self.flush_every == 0:
+            self.write_metrics()
+
+    def _share_phase(self, state, s):
+        p = self.policy
+        if p is not None:
+            return float(getattr(p, "share", np.nan)), str(getattr(p, "phase", ""))
+        if s is None or not len(s.choice) or (s.choice < 0).all():
+            return np.nan, "start"
+        innov = np.array(s.innovative + (False,), dtype=bool)[s.choice]
+        share = float(innov.mean())
+        return share, "innovate" if share > 0 else "select"
+
+    def _log_innovations(self, iteration: int, s: InnovationSample) -> None:
+        if not (iteration < self.log_all_until or iteration % self.log_every == 0):
+            return
+        rows = np.flatnonzero(s.innovated)
+        if not len(rows):
+            return
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        new, best = s.new_score[rows], s.best_before[rows]
+        table = pa.table({
+            "iteration": pa.array(np.full(len(rows), iteration, dtype=np.int32)),
+            "person": pa.array(rows.astype(np.int32)),
+            "strategy": pa.array([_short(s.names[c]) for c in s.choice[rows].tolist()]).dictionary_encode(),
+            "best_before": pa.array(best.astype(np.float32)),
+            "source_score": pa.array(s.source_score[rows].astype(np.float32)),
+            "new_score": pa.array(new.astype(np.float32)),
+            "improved": pa.array(new > s.source_score[rows]),
+            "became_best": pa.array(~np.isnan(best) & (new > best)),
+        })
+        if self._writer is None:
+            self._writer = pq.ParquetWriter(self.output_dir / "innovations.parquet", table.schema,
+                                            compression="zstd")
+        self._writer.write_table(table.cast(self._writer.schema))
+
+    # -- output ------------------------------------------------------------
+    def write_metrics(self) -> None:
+        import pandas as pd
+
+        pd.DataFrame(self.rows).to_parquet(self.output_dir / "metrics.parquet", index=False)
+
+    def on_shutdown(self, controller) -> None:
+        import pandas as pd
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        if self._writer is not None:
+            self._writer.close()
+            self._writer = None
+        self.write_metrics()
+        net = controller.scenario.network
+        if self._volumes:
+            vols = np.vstack(list(self._volumes))
+            ids = getattr(net, "link_ids", None)
+            frame = {"link": np.arange(net.n_links), "volume_last": vols[-1],
+                     "volume_mean": vols.mean(axis=0)}
+            if ids is not None and len(ids) == net.n_links:
+                frame["link_id"] = [str(i) for i in ids]
+            pd.DataFrame(frame).to_parquet(self.output_dir / "final_state.parquet", index=False)
+        last = self.rows[-1] if self.rows else {}
+        summary = {
+            "iterations": len(self.rows),
+            "last_iteration": last.get("iteration"),
+            "score_exec_last": last.get("score_exec_mean"),
+            "score_exec_mean_window": float(np.mean(self._scores)) if self._scores else None,
+            "mode_share_last": dict(self._shares[-1]) if self._shares else {},
+            "mode_share_mean_window": {m: float(np.mean([s[m] for s in self._shares]))
+                                       for m in self.modes} if self._shares else {},
+            "window": len(self._scores),
+            "wall_s": time.perf_counter() - self.started,
+        }
+        (self.output_dir / "final_summary.json").write_text(json.dumps(summary, indent=1))
+
+
+def _short(name: str) -> str:
+    """A strategy's column name: ``reroute``, ``time``, ``mode`` or a slug."""
+    n = name.lower()
+    if "subtourmodechoice" in n or "changetripmode" in n:
+        return "mode"
+    if "timeallocationmutator" in n:
+        return "time"
+    if n == "reroute":
+        return "reroute"
+    return "".join(c if c.isalnum() else "_" for c in n)

@@ -67,15 +67,16 @@ def test_listener_hook_order(equil_scenario):
     class Spy(ControllerListener):
         def __getattribute__(self, name):
             if name.startswith("on_"):
-                return lambda arg: calls.append(name)
+                return lambda *args: calls.append(name)
             return super().__getattribute__(name)
 
     Controller(equil_scenario, listeners=[Spy()], params=ControllerParams(iterations=2)).run()
     assert calls == [
         "on_startup",
-        "on_iteration_start", "on_before_mobsim", "on_after_mobsim", "on_scoring", "on_iteration_end",
+        "on_iteration_start", "on_before_mobsim", "on_after_mobsim", "on_scored", "on_scoring",
+        "on_iteration_end",
         "on_iteration_start", "on_after_replanning", "on_before_mobsim", "on_after_mobsim",
-        "on_scoring", "on_iteration_end",
+        "on_scored", "on_scoring", "on_iteration_end",
         "on_shutdown",
     ]
 
