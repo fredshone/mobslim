@@ -122,3 +122,40 @@ Branch `adaptive-innovation`. Newest entries first within each section.
   before the cap; reproducible seeded grid run that stops itself; bandit
   prefers mode change on the mode-only grid; exploration floor; no mode
   change without alternatives).
+
+## Baseline results and replan (Fri 4 Dec 22:40, before any adaptive SF run)
+
+Reference (3 seeds, 3,000 it., ~29 min each with 12 runs in parallel), final
+window: score 20.044 (sd 0.004), car 0.626, pt 0.242, walk 0.131 (sd < 0.001).
+Tolerances: score ± 0.100 (0.5% floor), each mode share ± 0.01 (1 pp floor),
+link volumes: the reference seeds agree with each other on 100% of links
+(GEH < 5).
+
+**No fast length (5% select tail) is equivalent.** Mode shares approach
+the reference with length but slowly (car: -0.14, -0.12, -0.10, -0.06,
+-0.03 at 100..1,000 iterations; GEH share 6%..88%).
+
+**Finding: the select-only tail moves mode shares a lot.** While innovating,
+the reference's car share is flat at ~0.535 from it. 400 to 2,899; in its
+99 select-only iterations it climbs to 0.627 (still rising). fast_L1000:
+0.47 while innovating, 0.60 after its 50 select-only iterations. So the
+result depends on the tail's length, and the plan's "innovation off for
+the last 5%" (5-50 iterations for runs of 100-1,000) is not comparable with
+MATSim default's 99.
+
+**Decisions (gate: replanned without human input):**
+
+1. Every method ends with (at least) **100 select-only iterations**, as
+   MATSim default. New sweep `fast100_L{200,300,600,1000,2000}` x 3 seeds
+   (innovation off for the last 100); it is "MATSim fast" in the headline.
+   The planned 5% sweep is kept and reported as found. Adaptive methods:
+   `min_select_iterations = 100`.
+2. **Stability rule recalibrated** (the plan says to check it against the
+   reference's select-only phase, then freeze): the planned 0.1% score /
+   0.5 pp shares never holds in 2 of 3 reference seeds within their 99
+   select-only iterations. Frozen: window 20, score range < 0.3%, every
+   mode share range < 1 pp (holds after 67, 69, 69 select-only iterations).
+3. **Target and epsilon basis**: the shortest fast100 length equivalent for
+   every seed; if none, the reference itself (target = EMA gain/drift ratio
+   at its mid-run, iteration 1,450; epsilon = EMA gain at its last
+   innovating iteration, 2,900). Fixed now, before fast100 results.

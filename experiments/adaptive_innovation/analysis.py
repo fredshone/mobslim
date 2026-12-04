@@ -30,7 +30,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from experiments.adaptive_innovation.run import FAST_LENGTHS, MODES, RESULTS, SEEDS
+from experiments.adaptive_innovation.run import (
+    FAST100_LENGTHS,
+    FAST_LENGTHS,
+    MODES,
+    RESULTS,
+    SEEDS,
+    SELECT_TAIL,
+)
 
 EMA = 0.2  # AdaptiveShareParams.ema
 FROZEN = RESULTS / "frozen.json"
@@ -90,13 +97,13 @@ def tolerances(ref_ids) -> dict:
 def judge(run_id: str, frozen: dict) -> dict:
     v = final_values(run_id)
     mean, tol = frozen["mean"], frozen["tol"]
-    checks = {k: abs(v[k] - mean[k]) <= tol[k] for k in tol}
+    checks = {k: bool(abs(v[k] - mean[k]) <= tol[k]) for k in tol}
     g = geh(volumes(run_id), np.asarray(frozen["reference_volumes"]))
     geh_share = float((g < frozen["geh_threshold"]).mean())
-    checks["volumes"] = geh_share >= frozen["geh_share_min"]
+    checks["volumes"] = bool(geh_share >= frozen["geh_share_min"])
     return {"run": run_id, **v, "geh_share": geh_share,
             "diff": {k: v[k] - mean[k] for k in tol},
-            "checks": checks, "equivalent": all(checks.values())}
+            "checks": checks, "equivalent": bool(all(checks.values()))}
 
 
 def ema(x: np.ndarray, a: float = EMA) -> np.ndarray:
@@ -128,35 +135,46 @@ def freeze(force: bool = False) -> dict:
         ref_vol = np.vstack([volumes(o) for o in others]).mean(axis=0)
         loo.append(float((geh(volumes(r), ref_vol) < 5).mean()))
     frozen["reference_loo_geh_share"] = loo
-    # the fast sweep
-    sweep = {}
-    for n in FAST_LENGTHS:
-        ids = [f"fast_L{n}_s{s}" for s in SEEDS]
-        if all(done(i) for i in ids):
-            verdicts = [judge(i, frozen) for i in ids]
-            sweep[n] = {"equivalent_all": all(v["equivalent"] for v in verdicts),
-                        "verdicts": verdicts}
-    frozen["fast_sweep"] = {str(k): v for k, v in sweep.items()}
-    best = next((n for n in sorted(sweep) if sweep[n]["equivalent_all"]), None)
-    frozen["fast_best_length"] = best
-    basis = best if best is not None else max(sweep) if sweep else None
-    frozen["fast_basis_length"] = basis
-    # target: gain/drift ratio at mid-run; epsilon: EMA gain when innovation stops
-    if basis is not None:
-        ratios, eps = [], []
-        for s in SEEDS:
-            m = metrics(f"fast_L{basis}_s{s}")
-            g, d = ema(m["gain_mean"].to_numpy()), ema(m["drift_abs_mean"].to_numpy())
-            mid = basis // 2
-            ratios.append(float(g[mid] / d[mid]))
-            stop = basis - math.ceil(0.05 * basis) - 1
-            eps.append(float(g[stop]))
-        frozen["target"] = float(np.mean(ratios))
-        frozen["target_by_seed"] = ratios
-        frozen["epsilon"] = float(np.mean(eps))
-        frozen["epsilon_by_seed"] = eps
+    # the fast sweeps: as planned (innovation off for the last 5%) and fair
+    # (off for the last SELECT_TAIL iterations, as MATSim default)
+    for key, method, lengths in (("fast_sweep", "fast", FAST_LENGTHS),
+                                 ("fast100_sweep", "fast100", FAST100_LENGTHS)):
+        sweep = {}
+        for n in lengths:
+            ids = [f"{method}_L{n}_s{s}" for s in SEEDS]
+            if all(done(i) for i in ids):
+                verdicts = [judge(i, frozen) for i in ids]
+                sweep[n] = {"equivalent_all": all(v["equivalent"] for v in verdicts),
+                            "verdicts": verdicts}
+        frozen[key] = {str(k): v for k, v in sweep.items()}
+        frozen[f"{method}_best_length"] = next(
+            (n for n in sorted(sweep) if sweep[n]["equivalent_all"]), None)
+    frozen["fast_best_length"] = frozen["fast100_best_length"] or frozen["fast_best_length"]
+    # target: gain/drift ratio at mid-run; epsilon: EMA gain at the last
+    # innovating iteration. Basis: the shortest fast100 length equivalent for
+    # every seed, else the reference itself (rule fixed before its results)
+    best = frozen["fast100_best_length"]
+    if best is not None:
+        basis = [(f"fast100_L{best}_s{s}", best // 2, best - SELECT_TAIL - 1) for s in SEEDS]
+        frozen["basis"] = f"fast100_L{best}"
+    else:
+        last = config(refs[0])["disable_innovation_at"] - 1
+        basis = [(r, last // 2, last) for r in refs]
+        frozen["basis"] = "reference"
+    ratios, eps = [], []
+    for r, mid, stop in basis:
+        m = metrics(r)
+        g, d = ema(m["gain_mean"].to_numpy()), ema(m["drift_abs_mean"].to_numpy())
+        ratios.append(float(g[mid] / d[mid]))
+        eps.append(float(g[stop]))
+    frozen["target"] = float(np.mean(ratios))
+    frozen["target_by_seed"] = ratios
+    frozen["epsilon"] = float(np.mean(eps))
+    frozen["epsilon_by_seed"] = eps
     # stability rule against the reference's select-only end
-    frozen["stability_check"] = stability_check(refs)
+    frozen["stability_check_plan"] = stability_check(refs)
+    frozen["stability"] = {"window": 20, "score_tol": 0.003, "share_tol": 0.01}
+    frozen["stability_check"] = stability_check(refs, 20, 0.003, 0.01)
     FROZEN.write_text(json.dumps(frozen, indent=1))
     return frozen
 
@@ -173,13 +191,13 @@ def stability_check(refs, window=20, score_tol=0.001, share_tol=0.005) -> dict:
         for end in range(window, len(sel) + 1):
             w = sel.iloc[end - window:end]
             s = w["score_exec_mean"]
-            ok = s.max() - s.min() < score_tol * abs(s.mean())
+            ok = bool(s.max() - s.min() < score_tol * abs(s.mean()))
             ok &= all(w[f"mode_share_{x}"].max() - w[f"mode_share_{x}"].min() < share_tol for x in MODES)
             if ok:
                 holds_at = end
                 break
         last = sel.iloc[-window:]
-        out[r] = {"select_iterations": len(sel), "first_holds_after": holds_at,
+        out[r] = {"select_iterations": int(len(sel)), "first_holds_after": holds_at,
                   "score_range_last": float(last["score_exec_mean"].max() - last["score_exec_mean"].min()),
                   "share_range_last": {x: float(last[f"mode_share_{x}"].max() - last[f"mode_share_{x}"].min())
                                        for x in MODES}}
@@ -215,9 +233,9 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "freeze":
         f = freeze(args.force)
-        show = {k: v for k, v in f.items() if k not in ("reference_volumes", "fast_sweep")}
+        show = {k: v for k, v in f.items() if k not in ("reference_volumes", "fast_sweep", "fast100_sweep")}
         print(json.dumps(show, indent=1))
-        for n, s in f["fast_sweep"].items():
+        for n, s in list(f["fast_sweep"].items()) + list(f["fast100_sweep"].items()):
             print(n, s["equivalent_all"], [(v["run"], round(v["score"], 4), {k: round(x, 4) for k, x in v["diff"].items()},
                                             round(v["geh_share"], 3), v["equivalent"]) for v in s["verdicts"]])
     else:

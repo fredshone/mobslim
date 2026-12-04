@@ -21,7 +21,11 @@ FROZEN = {
     "multimodal": dict(target=0.8, epsilon=0.01, max_iterations=300),
     "modeonly": dict(target=0.8, epsilon=0.01, max_iterations=300),
 }
-STABILITY = StabilityRule(window=20, score_tol=0.001, share_tol=0.005)
+# calibrated on the reference's select-only end (holds after 67-69
+# select-only iterations in all 3 seeds; the plan's 0.1% / 0.5 pp never held
+# in 2 of 3): see PROGRESS.md
+STABILITY = StabilityRule(window=20, score_tol=0.003, share_tol=0.01)
+SELECT_TAIL = 100  # select-only iterations at the end, as MATSim default
 
 
 def params_for(scenario: str) -> AdaptiveShareParams:
@@ -29,7 +33,8 @@ def params_for(scenario: str) -> AdaptiveShareParams:
     if f["target"] is None or f["epsilon"] is None:
         raise RuntimeError(f"adaptive settings for {scenario} are not frozen yet (Phase 2)")
     return AdaptiveShareParams(target=f["target"], epsilon=f["epsilon"],
-                               max_iterations=f["max_iterations"], stability=STABILITY)
+                               max_iterations=f["max_iterations"], stability=STABILITY,
+                               min_select_iterations=SELECT_TAIL if scenario == "siouxfalls" else 0)
 
 
 def adaptive_policy(method: str, base, seed: int, scenario: str = "siouxfalls"):

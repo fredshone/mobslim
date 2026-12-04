@@ -21,8 +21,9 @@ strategy for the next replanning). Pass one as the controller's
     weights; everyone else selects (ChangeExpBeta). Once EMA(gain) has been
     below ``epsilon`` for ``patience`` iterations, the share ramps linearly
     to 0 over ``ramp`` iterations, then the run continues select-only until
-    the scores and mode shares are stable (see :class:`StabilityRule`) for
-    at least ``min_select_fraction`` of the iterations so far, and stops.
+    the scores and mode shares are stable (see :class:`StabilityRule`), for
+    at least ``min_select_fraction`` of the iterations so far and
+    ``min_select_iterations``, and stops.
 
 :class:`AgentBandit`
     The same budget (share x persons), spent per person: each person keeps a
@@ -88,6 +89,7 @@ class AdaptiveShareParams:
     patience: int = 20  # iterations below epsilon before cooling
     ramp: int = 20  # iterations from the share to 0
     min_select_fraction: float = 0.05  # select-only iterations, of all so far
+    min_select_iterations: int = 0  # and at least this many
     max_iterations: int = 1000  # hard cap (cooling is forced in time to finish)
     drift_floor: float = 1e-6  # a deterministic simulation has no drift
     stability: StabilityRule = field(default_factory=StabilityRule)
@@ -181,7 +183,8 @@ class AdaptiveShare(ControllerListener):
         self.scores.append(state.metrics.get("score_executed", np.nan))
         self.shares.append(mode_shares(state.metrics, p.modes))
         nxt = it + 1
-        reserve = p.ramp + max(p.stability.window, math.ceil(p.min_select_fraction * p.max_iterations))
+        reserve = p.ramp + max(p.stability.window, p.min_select_iterations,
+                               math.ceil(p.min_select_fraction * p.max_iterations))
         if self.phase == "innovate":
             if self.ema_gain is not None and self.ema_drift is not None:
                 self.ratio = self.ema_gain / max(self.ema_drift, p.drift_floor)
@@ -197,7 +200,8 @@ class AdaptiveShare(ControllerListener):
                 self.phase, self.select_start, self.share = "select", nxt, 0.0
         elif self.phase == "select":
             n_select = it - self.select_start + 1
-            need = max(p.stability.window, math.ceil(p.min_select_fraction * (it + 1)))
+            need = max(p.stability.window, p.min_select_iterations,
+                       math.ceil(p.min_select_fraction * (it + 1)))
             if n_select >= need and p.stability.holds(self.scores, self.shares):
                 self.stop(state, it)
         if self.stopped_at is None and nxt >= p.max_iterations:

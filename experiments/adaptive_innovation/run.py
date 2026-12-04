@@ -31,6 +31,10 @@ ROOT = HERE.parent.parent
 
 SEEDS = (1, 2, 3)
 FAST_LENGTHS = (100, 200, 300, 600, 1000)
+# the fair sweep: innovation off for the last SELECT_TAIL iterations, as in
+# MATSim default (whose last 99 are select-only); see PROGRESS.md
+FAST100_LENGTHS = (200, 300, 600, 1000, 2000)
+SELECT_TAIL = 100
 REFERENCE_ITERATIONS = 3000
 ADAPTIVE_MAX = 1000
 FAST_WEIGHTS = (0.7, 0.1, 0.1, 0.1)  # select, reroute, mode, time
@@ -39,6 +43,7 @@ MODES = ("car", "pt", "walk")
 GROUPS = {
     "reference": [f"reference_s{s}" for s in SEEDS],
     "fast": [f"fast_L{n}_s{s}" for n in FAST_LENGTHS for s in SEEDS],
+    "fast100": [f"fast100_L{n}_s{s}" for n in FAST100_LENGTHS[::-1] for s in SEEDS],
     "ashare": [f"ashare_s{s}" for s in SEEDS],
     "aagent": [f"aagent_s{s}" for s in SEEDS],
     "ablation": [f"aagent-k0_s{s}" for s in SEEDS],
@@ -119,9 +124,9 @@ def build(spec: dict, out: Path):
         manager = base if iterations == REFERENCE_ITERATIONS else strategies_with_weights(
             base, [w for w, _ in base.strategies], iterations - math.ceil(iterations * 100 / 3001))
         config["weights"] = [w for w, _ in manager.strategies]
-    elif method == "fast":
+    elif method in ("fast", "fast100"):
         iterations = spec["length"]
-        disable = iterations - math.ceil(0.05 * iterations)
+        disable = iterations - (SELECT_TAIL if method == "fast100" else math.ceil(0.05 * iterations))
         manager = strategies_with_weights(base, FAST_WEIGHTS, disable)
         config["weights"] = list(FAST_WEIGHTS)
     elif method.startswith("ashare") or method.startswith("aagent"):
