@@ -169,12 +169,12 @@ class InnovationStatsListener_inmemory(InnovationStatsListener):
 
 
 def test_adaptive_share_runs_are_reproducible_and_stop():
-    params = AdaptiveShareParams(target=0.8, epsilon=0.02, max_iterations=120)
-    a = run_grid("multimodal", AdaptiveShare(grids.strategies(), params), 120)
-    b = run_grid("multimodal", AdaptiveShare(grids.strategies(), params), 120)
+    params = AdaptiveShareParams(target=0.8, epsilon=0.03, max_iterations=200)
+    a = run_grid("multimodal", AdaptiveShare(grids.strategies(), params), 200)
+    b = run_grid("multimodal", AdaptiveShare(grids.strategies(), params), 200)
     cols = ("share", "score_exec_mean", "mode_share_car")
     assert [[r[c] for c in cols] for r in a] == [[r[c] for c in cols] for r in b]
-    assert len(a) < 120  # stopped by itself
+    assert len(a) < 200 - 60  # stopped by itself, well before the forced cooling
     assert a[-1]["share"] == 0.0 and a[-1]["phase"] in ("select", "done")
 
 

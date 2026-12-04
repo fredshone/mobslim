@@ -60,3 +60,65 @@ Branch `adaptive-innovation`. Newest entries first within each section.
   repeated locations; hand-worked choice sets; MATSim's activity chains with
   the "car never teleports" check over long random walks; never car without
   availability; batch == per plan; config).
+
+## Phase 2: instrumentation and baselines (code done Fri 4 Dec 22:05)
+
+- `Controller`: `on_scored(state, raw_scores)` listener hook between
+  `score_all` and `apply_scores`; a listener may set `state.stop` to end the
+  run (`iterations` is then a maximum).
+- `VectorRunner`: records `last_choice` (strategy per person),
+  `last_strategy_names`, `last_innovative`, `last_source_score` (score of the
+  plan an innovation copied); accepts a manager with `choose_many(iteration,
+  rng, n, population)` that picks each person's strategy (default path
+  unchanged: same random numbers).
+- `replanning/innovation.py`: `measure` (gain, drift), `link_volumes`,
+  `InnovationStatsListener` (PLAN §7 files).
+- `experiments/adaptive_innovation/run.py` (resumable launcher, one OS
+  process per run), `grids.py` (multimodal and mode-only grids),
+  `analysis.py` (freeze, report), `plots.py`.
+- Baselines launched 22:08: reference x3 (3,000 it.), fast sweep x3 seeds x
+  {100, 200, 300, 600, 1,000}; 12 in parallel, ~1 s/iteration each.
+
+### Decisions (Phase 2)
+
+- **Gain statistic: plain mean, not the median.** In the first baseline data
+  the median gain is 0 from iteration ~3 on (most innovations don't beat the
+  best plan), and a mean clipped at the 95th percentile is 0 too once fewer
+  than 5% improve (iteration ~100 at 30%). The plain mean declines smoothly
+  (fast_L200_s1: 0.11 at it. 5, 0.021 at 25, 0.0095 at 50, 0.003 at 100,
+  0.0007 at 175); the largest single gains are ~1 util, so one lucky score
+  among thousands of innovators moves it by a few percent. EMA smoothing and
+  `share_max` remain the guard against lucky scores.
+- **Disk: 4.1 GB free on C:.** `innovations.parquet` logs every innovation
+  for iterations < 50, then every 25th iteration (~20 bytes/row). Metrics
+  are per iteration regardless.
+- **Final state = mean of the last 10 iterations** (score, mode shares,
+  link volumes), for every method, to damp single-iteration noise.
+- **Link volumes**: car vehicles entering each link (from the links each leg
+  got through), not pt vehicles.
+- **Mode shares**: share of legs (one leg per trip in mobslim).
+- **Target and epsilon** (frozen by `analysis.py freeze` from the fast run
+  with the shortest equivalent length, mean over its 3 seeds): target =
+  EMA(gain)/EMA(|drift|) at mid-run; epsilon = EMA(gain) at the last
+  innovating iteration (where that run stops innovating and still ends
+  equivalent).
+- Grid scenarios (tests and demo only, not judged against MATSim): target
+  0.8, epsilon 0.01, max 300 iterations, chosen by hand.
+
+## Phase 3/4: adaptive share and per-agent (code done Fri 4 Dec 22:15)
+
+- `replanning/adaptive.py`: `AdaptiveShare` (learner, cooling, stop),
+  `AgentBandit` (scorecards, pooling k=3, Thompson bids, disruption weight 3
+  for mode change, 10% exploration floor, mode mask from
+  `can_change_mode`), `StabilityRule`.
+- Mode-only grid redesigned: congestion made time mutation the best
+  innovation, so the grid now has slow, uncongested roads (3 m/s) and fast
+  timetabled buses, and typical durations matching the initial day. Mode
+  change then leads early (bids at it. 8: 730 mode, 428 time, 42 reroute);
+  later time mutation takes over as those who gain from the bus have
+  switched.
+- Tests: `tests/test_adaptive_innovation.py` (gain/drift; share down when
+  drift rises; cooling reaches 0 and stops; stability wait; forced cooling
+  before the cap; reproducible seeded grid run that stops itself; bandit
+  prefers mode change on the mode-only grid; exploration floor; no mode
+  change without alternatives).

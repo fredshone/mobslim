@@ -13,7 +13,7 @@ strategy for the next replanning). Pass one as the controller's
     their owners' best plans) with the **drift** of re-run plans (how much
     unchanged plans' scores moved: the noise innovation has to beat)::
 
-        ratio_t = EMA(gain) / EMA(mean |drift|)
+        ratio_t = EMA(mean gain) / EMA(mean |drift|)
         share_{t+1} = clip(share_t * exp(eta * (log ratio_t - log target)),
                            share_min, share_max)
 
@@ -47,7 +47,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 from mobslim.listeners import ControllerListener, IterationState
-from mobslim.replanning.innovation import measure, mode_shares, winsorized_mean
+from mobslim.replanning.innovation import measure, mode_shares
 
 
 @dataclass(frozen=True)
@@ -161,8 +161,11 @@ class AdaptiveShare(ControllerListener):
         gain = s.gain
         g = gain[~np.isnan(gain)]
         if len(g):
-            gw = winsorized_mean(g)
-            self.ema_gain = gw if self.ema_gain is None else (1 - a) * self.ema_gain + a * gw
+            # the plain mean: the median is 0 once most innovations fail
+            # (and so is a mean clipped at a high quantile); single lucky
+            # scores move a mean over thousands of innovators very little
+            gm = float(g.mean())
+            self.ema_gain = gm if self.ema_gain is None else (1 - a) * self.ema_gain + a * gm
         d = s.drift[s.rerun]
         if len(d):
             dm = float(np.abs(d).mean())
