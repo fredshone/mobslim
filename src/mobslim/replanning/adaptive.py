@@ -19,7 +19,9 @@ strategy for the next replanning). Pass one as the controller's
 
     Innovators pick an innovative strategy by the base manager's relative
     weights; everyone else selects (ChangeExpBeta). Once EMA(gain) has been
-    below ``epsilon`` for ``patience`` iterations, the share ramps linearly
+    below ``epsilon`` for ``patience`` iterations (or, with
+    ``cool_when_pinned``, the share has been at ``share_min`` that long), the
+    share ramps linearly
     to 0 over ``ramp`` iterations, then the run continues select-only until
     the scores and mode shares are stable (see :class:`StabilityRule`), for
     at least ``min_select_fraction`` of the iterations so far and
@@ -87,6 +89,7 @@ class AdaptiveShareParams:
     target: float = 1.0  # gain / drift ratio at which the share holds
     epsilon: float = 0.0  # gain (utils) below which innovation is done
     patience: int = 20  # iterations below epsilon before cooling
+    cool_when_pinned: bool = False  # also cool after patience iterations at share_min
     ramp: int = 20  # iterations from the share to 0
     min_select_fraction: float = 0.05  # select-only iterations, of all so far
     min_select_iterations: int = 0  # and at least this many
@@ -122,6 +125,7 @@ class AdaptiveShare(ControllerListener):
         self.ema_drift: Optional[float] = None
         self.ratio: Optional[float] = None
         self.below = 0
+        self.pinned = 0
         self.cool_start: Optional[int] = None
         self.cool_from = 0.0
         self.select_start: Optional[int] = None
@@ -191,7 +195,9 @@ class AdaptiveShare(ControllerListener):
                 step = p.eta * (math.log(max(self.ratio, 1e-9)) - math.log(p.target))
                 self.share = float(np.clip(self.share * math.exp(step), p.share_min, p.share_max))
                 self.below = self.below + 1 if self.ema_gain < p.epsilon else 0
-            if self.below >= p.patience or nxt >= p.max_iterations - reserve:
+                self.pinned = self.pinned + 1 if self.share <= p.share_min + 1e-12 else 0
+            pinned = p.cool_when_pinned and self.pinned >= p.patience
+            if self.below >= p.patience or pinned or nxt >= p.max_iterations - reserve:
                 self.phase, self.cool_start, self.cool_from = "cool", nxt, self.share
         if self.phase == "cool":
             k = nxt - self.cool_start + 1

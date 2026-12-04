@@ -175,7 +175,7 @@ def freeze(force: bool = False) -> dict:
     frozen["stability_check_plan"] = stability_check(refs)
     frozen["stability"] = {"window": 20, "score_tol": 0.003, "share_tol": 0.01}
     frozen["stability_check"] = stability_check(refs, 20, 0.003, 0.01)
-    FROZEN.write_text(json.dumps(frozen, indent=1))
+    FROZEN.write_text(json.dumps(frozen, indent=1), encoding="utf-8")
     return frozen
 
 
@@ -210,8 +210,8 @@ def report() -> dict:
     frozen = json.loads(FROZEN.read_text())
     rows = []
     for p in sorted(RESULTS.iterdir()):
-        if not p.is_dir() or not done(p.name):
-            continue
+        if not p.is_dir() or not done(p.name) or "_g" in p.name:
+            continue  # grid runs are demos, not judged against Sioux Falls
         v = judge(p.name, frozen)
         c = config(p.name)
         m = metrics(p.name)
@@ -219,7 +219,7 @@ def report() -> dict:
                   "wall_s": c.get("wall_s"), "method": c.get("method")})
         rows.append(v)
     out = {"runs": rows}
-    (RESULTS / "report.json").write_text(json.dumps(out, indent=1, default=float))
+    (RESULTS / "report.json").write_text(json.dumps(out, indent=1, default=float), encoding="utf-8")
     frame = pd.DataFrame([{k: r[k] for k in ("run", "iterations", "score", "share_car", "share_pt",
                                              "share_walk", "geh_share", "equivalent")} for r in rows])
     print(frame.round(4).to_string(index=False))

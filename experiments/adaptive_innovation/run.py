@@ -47,6 +47,8 @@ GROUPS = {
     "ashare": [f"ashare_s{s}" for s in SEEDS],
     "aagent": [f"aagent_s{s}" for s in SEEDS],
     "ablation": [f"aagent-k0_s{s}" for s in SEEDS],
+    "v2": [f"{m}_s{s}" for m in ("ashare2", "aagent2", "aagent2-w1") for s in SEEDS],
+    "refshort": [f"refshort_L{n}_s{s}" for n in (2000, 1500, 1000, 500) for s in SEEDS],
 }
 
 
@@ -119,17 +121,17 @@ def build(spec: dict, out: Path):
     base = published_strategies(cfg)
     policy = None
     config = {"scenario": "siouxfalls", "mobsim": "HermesSim (defaults: stuck 10 s, no end time)"}
-    if method == "reference":
+    if method in ("reference", "refshort"):
         iterations = spec["length"] or REFERENCE_ITERATIONS
         manager = base if iterations == REFERENCE_ITERATIONS else strategies_with_weights(
-            base, [w for w, _ in base.strategies], iterations - math.ceil(iterations * 100 / 3001))
+            base, [w for w, _ in base.strategies], iterations - SELECT_TAIL)
         config["weights"] = [w for w, _ in manager.strategies]
     elif method in ("fast", "fast100"):
         iterations = spec["length"]
         disable = iterations - (SELECT_TAIL if method == "fast100" else math.ceil(0.05 * iterations))
         manager = strategies_with_weights(base, FAST_WEIGHTS, disable)
         config["weights"] = list(FAST_WEIGHTS)
-    elif method.startswith("ashare") or method.startswith("aagent"):
+    elif method.split("-")[0].rstrip("2") in ("ashare", "aagent"):
         from experiments.adaptive_innovation.adaptive_runs import adaptive_policy
 
         iterations = spec["length"] or ADAPTIVE_MAX

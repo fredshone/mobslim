@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -74,6 +76,9 @@ def _save(fig, name, mode):
     STATIC.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
     fig.savefig(STATIC / f"adaptive_{name}_{mode}.svg", format="svg", transparent=True)
+    preview = os.environ.get("ADAPTIVE_PREVIEW")  # a directory: also write PNGs to look at
+    if preview and mode == "light":
+        fig.savefig(Path(preview) / f"adaptive_{name}.png", format="png", dpi=110, facecolor="white")
     import matplotlib.pyplot as plt
 
     plt.close(fig)
@@ -225,7 +230,9 @@ def fig_gain_drift(frozen, mode):
         for (key, label), slot in zip(STRATEGIES, (3, 4, 5)):
             col = f"{key}_gain_mean"
             if col in m:
-                ax.plot(m["iteration"], ema(m[col].to_numpy(), 0.1), color=SERIES[mode][slot], lw=1.6,
+                raw = m[col].to_numpy()
+                ax.plot(m["iteration"], np.where(np.isnan(raw), np.nan, ema(raw, 0.1)),
+                        color=SERIES[mode][slot], lw=1.6,
                         label=f"gain: {label}")
         ax.plot(m["iteration"], ema(m["drift_abs_mean"].to_numpy(), 0.1), color=th["text"], lw=1.6,
                 ls="--", label="drift (re-run plans)")
@@ -327,7 +334,7 @@ def tables(report, frozen) -> None:
         if pts:
             lines.append(f"| {label} | {', '.join(f'{n:,}' for n, _ in pts)} | "
                          f"{sum(e for _, e in pts)}/{len(pts)} | {wall(key + '_s{s}')} |")
-    (GEN / "adaptive_headline.md").write_text("\n".join(lines) + "\n")
+    (GEN / "adaptive_headline.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     lines = ["| Run | Iterations | Score | Car | PT | Walk | Links GEH < 5 | Equivalent |",
              "|---|---|---|---|---|---|---|---|"]
@@ -336,7 +343,7 @@ def tables(report, frozen) -> None:
             lines.append(f"| `{r['run']}` | {r['iterations']:,} | {r['score']:.3f} | {r['share_car']:.3f} | "
                          f"{r['share_pt']:.3f} | {r['share_walk']:.3f} | {r['geh_share']:.1%} | "
                          f"{'yes' if r['equivalent'] else 'no'} |")
-    (GEN / "adaptive_runs.md").write_text("\n".join(lines) + "\n")
+    (GEN / "adaptive_runs.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     t = frozen["tol"]
     mn = frozen["mean"]
@@ -345,7 +352,7 @@ def tables(report, frozen) -> None:
     for m in MODES:
         lines.append(f"| {m} share | {mn[f'share_{m}']:.3f} | ± {t[f'share_{m}']:.3f} |")
     lines.append(f"| Link volumes | mean of the 3 seeds | ≥ {frozen['geh_share_min']:.0%} of links with GEH < 5 |")
-    (GEN / "adaptive_tolerances.md").write_text("\n".join(lines) + "\n")
+    (GEN / "adaptive_tolerances.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():

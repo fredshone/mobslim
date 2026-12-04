@@ -159,3 +159,42 @@ MATSim default's 99.
    every seed; if none, the reference itself (target = EMA gain/drift ratio
    at its mid-run, iteration 1,450; epsilon = EMA gain at its last
    innovating iteration, 2,900). Fixed now, before fast100 results.
+
+## Adaptive results v1 (Fri 4 Dec 23:26), frozen settings
+
+Frozen (results/frozen.json, copied to frozen.json here): basis = reference
+(no fast100 length equivalent for every seed: mode shares match to < 0.003,
+but scores miss by -0.09..-0.40, worse for longer runs); target 0.2428,
+epsilon 0.00039.
+
+| run | iterations | score | car | pt | walk | GEH<5 | equivalent |
+|---|---|---|---|---|---|---|---|
+| ashare s1/s2/s3 | 999 (cap) | 20.005/19.985/20.003 | 0.627 | 0.236-0.238 | 0.135-0.136 | 81/84/78% | no (volumes) |
+| aagent s1/s2/s3 | 999 (cap) | 19.946/19.957/19.966 | 0.660/0.644/0.655 | 0.22-0.23 | 0.12-0.13 | 78/92/78% | no (car share, volumes) |
+
+- **Adaptive share** goes 0.3 -> 0.4 (cap) for ~70 iterations, then down to
+  share_min (0.02) by it. ~140 as gain/drift falls below target, and stays
+  there: EMA gain at 2% is ~0.0005-0.002, above epsilon, so it never cools
+  by itself; forced cooling at it. 880. Its innovating score reaches the
+  reference's pre-tail level (20.07) at it. 880 (reference: 2,900). Passes
+  score and mode shares (no fast run does); fails link volumes.
+- **Adaptive per-agent**: mode change's disruption weight 3 starves it
+  (~4-8% of innovations); car share stays ~0.73 while innovating, ends
+  0.64-0.66. At it. ~190 the share jumps back to 0.4 for ~50 iterations (a
+  burst of mode-change gains raises the ratio). Fails car share and volumes.
+- Link volumes seem to need many reroutes per agent: reference ~39 (4% x
+  1/3 x 2,900), ashare ~18, fast100_L1000 ~90 (93-96% GEH).
+- Ablation k=0 crashed (bug: persons with no record bid NaN, fixed in
+  8d30eeb); rerun.
+
+## v2 follow-up (decided Fri 23:35, after v1 results: post hoc, labelled so)
+
+No frozen threshold changes. New methods/baselines, reported alongside v1:
+
+- `ashare2`, `aagent2`: also cool once the share has been at share_min for
+  `patience` (20) iterations (the controller already says innovation is
+  not worth its noise there). Uses only frozen parameters.
+- `aagent2-w1`: aagent2 with disruption weight 1 for mode change (ablation).
+- `refshort_L{500,1000,1500,2000}`: MATSim default's weights at shorter
+  lengths, innovation off for the last 100 iterations: how short can the
+  default settings be?

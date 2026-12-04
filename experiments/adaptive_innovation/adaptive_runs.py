@@ -42,12 +42,21 @@ def params_for(scenario: str) -> AdaptiveShareParams:
 def adaptive_policy(method: str, base, seed: int, scenario: str = "siouxfalls"):
     """``(policy, manager)`` for ``ashare`` / ``aagent`` / ``aagent-k0``.
     The policy is both the controller's strategy manager and a listener."""
+    from dataclasses import replace
+
     params = params_for(scenario)
-    if method == "ashare":
+    family, _, variant = method.partition("-")
+    if family.endswith("2"):  # v2: also cool once pinned at share_min (PROGRESS.md)
+        params = replace(params, cool_when_pinned=True)
+        family = family[:-1]
+    if family == "ashare":
         policy = AdaptiveShare(base, params)
-    elif method.startswith("aagent"):
-        k = 0.0 if method.endswith("-k0") else 3.0
-        policy = AgentBandit(base, params, AgentBanditParams(k=k))
+    elif family == "aagent":
+        k = 0.0 if variant == "k0" else 3.0
+        disruption = None
+        if variant == "w1":
+            disruption = {s.name: 1.0 for _, s in base.strategies if s.is_innovative}
+        policy = AgentBandit(base, params, AgentBanditParams(k=k, disruption=disruption))
     else:
         raise ValueError(method)
     return policy, policy
