@@ -270,7 +270,10 @@ class AgentBandit(AdaptiveShare):
         """``(n, S)``: own record shrunk towards the population mean."""
         k = self.bandit.k
         pop_mean = self.pop_sum / np.maximum(self.pop_count, 1e-12)
-        return (self.total + k * pop_mean[None, :]) / (self.count + k)
+        n = self.count + k
+        own = (self.total + k * pop_mean[None, :]) / np.maximum(n, 1e-12)
+        # no data of their own and no pooling (k = 0): the population mean
+        return np.where(n > 1e-9, own, pop_mean[None, :])
 
     def _allowed(self) -> np.ndarray:
         allowed = np.ones(self.count.shape, dtype=bool)
@@ -289,7 +292,7 @@ class AgentBandit(AdaptiveShare):
         mean = self.expected_gain()
         pop_mean = self.pop_sum / np.maximum(self.pop_count, 1e-12)
         pop_var = np.maximum(self.pop_sq / np.maximum(self.pop_count, 1e-12) - pop_mean ** 2, 0.0)
-        sd = np.sqrt(pop_var)[None, :] / np.sqrt(self.count + k)
+        sd = np.sqrt(pop_var)[None, :] / np.sqrt(np.maximum(self.count + k, 1.0))
         draw = mean + sd * rng.standard_normal(mean.shape)
         bids = draw / self.disruption[None, :]
         allowed = self._allowed()

@@ -226,3 +226,13 @@ def test_can_change_mode():
         .leg("bike").act("h", 0).build(),  # unknown mode
     }
     assert can_change_mode(Population.from_plans(plans), ("car", "pt")).tolist() == [True, False, False]
+
+
+def test_bandit_without_pooling_bids_for_everyone():
+    pol = AgentBandit(grids.strategies(), AdaptiveShareParams(target=1.0),
+                      AgentBanditParams(k=0.0, explore=0.0))
+    pol._ensure(1000)
+    pol.pop_count[:] = 10.0
+    pol.pop_sum[:] = [1.0, 2.0, 3.0]
+    codes = pol.choose_many(1, np.random.default_rng(0), 1000)
+    assert np.isin(codes, pol.innov).sum() == int(round(pol.share * 1000))
