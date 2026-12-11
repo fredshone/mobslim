@@ -213,7 +213,11 @@ def berlin_config(sample: str):
                    f'<param name="strategyName" value="{name}"/><param name="weight" value="{w}"/>'
                    f'</parameterset>' for name, w in BERLIN_STRATEGIES)
     out = path.with_name("config-replanning.xml")
-    out.write_text(text.replace(marker, marker + sets, 1), encoding="utf-8")
+    text = text.replace(marker, marker + sets, 1)
+    if not out.exists() or out.read_text(encoding="utf-8") != text:  # runs start together: write once
+        part = out.with_name(f"{out.name}.{os.getpid()}.part")
+        part.write_text(text, encoding="utf-8")
+        part.replace(out)
     return MatsimConfig.load(out)
 
 
