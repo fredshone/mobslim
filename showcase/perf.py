@@ -54,14 +54,10 @@ class PerfCase:
     config: str = "config.xml"
     params: dict = field(default_factory=dict)
     grid: int = 0  # ... or a synthetic grid of this size
+    open_berlin: str = ""  # ... or Open Berlin's sample of this name ("1pct"; showcase.open_berlin)
     persons: int = 0
     capacity: float = 1.0
     transit: bool = False
-    # > 0: plans learned by MATSim (this many iterations of the scenario's own
-    # replanning, on ``learn_mobsim``) instead of its iteration-0 plans
-    learn_iterations: int = 0
-    learn_mobsim: str = "hermes"
-    learn_weights: dict = field(default_factory=dict)  # strategyName -> weight while learning
     optional: bool = False  # run only when asked for (see :func:`selected`)
     variants: tuple = ()  # run only the variants whose label contains one of these
     xmx: str = "10g"  # the JVM's heap (MATSim)
@@ -71,39 +67,38 @@ def _cap(f):
     return {("qsim", "flowCapacityFactor"): f, ("qsim", "storageCapacityFactor"): f}
 
 
-CONGESTED = 0.3  # flow and storage capacity factor of the congested grids
+CONGESTED = 0.3  # flow and storage capacity factor of the grids: queues and spillback
+SPACING = 200.0  # [m] between the grids' nodes, before jitter
 
 
-def _grid(n: int, congested: bool = False, **kw) -> PerfCase:
-    """An n x n grid with 4 n (n + 1) links and 16.4 car commuters per cell
-    (26,240 on the 40x40 grid); ``congested``: at capacity x :data:`CONGESTED`."""
+def _grid_km(n: int) -> str:
+    return f"{n * SPACING / 1000:.0f}km"
+
+
+def _grid(n: int, **kw) -> PerfCase:
+    """An n x n grid (n x 200 m a side) with 4 n (n + 1) links and 16.4 car
+    commuters per cell (26,240 on the 40x40 grid), at capacity x :data:`CONGESTED`."""
     persons = 26_240 * n * n // 1600
-    if congested:
-        return PerfCase(f"grid-{n}-congested", f"the same at capacity x{CONGESTED}: queues and "
-                        "spillback", grid=n, persons=persons, capacity=CONGESTED, **kw)
-    return PerfCase(f"grid-{n}", f"{n}x{n} grid: {4 * n * (n + 1):,} links, {persons:,} car "
-                    "commuters", grid=n, persons=persons, **kw)
+    return PerfCase(f"grid{_grid_km(n)}", f"{n}x{n} grid: {4 * n * (n + 1):,} links, "
+                    f"{persons:,} car commuters, capacity x{CONGESTED}", grid=n,
+                    persons=persons, capacity=CONGESTED, **kw)
 
 
-# grid-320 only runs when asked for by size (``-k 320``), on the fast mobsims:
+# grid64km only runs when asked for by size (``-k 64km``), on the fast mobsims:
 # a 1.7 million person day takes MATSim's QSim and MobSlim's QSim and AgentSim hours
 FAST = ("MATSim Hermes", "HermesSim", "PSim", "MobSlim DSim")
 
 CASES = [
     _grid(40),
-    _grid(40, congested=True),
     _grid(80),
-    _grid(80, congested=True),
     _grid(160, xmx="40g"),
-    _grid(160, congested=True, xmx="40g"),
     _grid(320, optional=True, variants=FAST, xmx="100g"),
-    _grid(320, congested=True, optional=True, variants=FAST, xmx="100g"),
-    # learned plans: the shipped iteration-0 plans gridlock the network on every mobsim
-    PerfCase("siouxfalls", "MATSim Sioux Falls 2014: 84,110 agents, car and bus (2,040 departures)",
-             "siouxfalls-2014", "config_default.xml", transit=True, learn_iterations=10,
-             # 30% of agents innovate per iteration (the shipped 3% is tuned for 3,000 iterations)
-             learn_weights={"ChangeExpBeta": 0.7, "ReRoute": 0.1, "SubtourModeChoice": 0.1,
-                            "TimeAllocationMutator": 0.1}),
+    # MATSim's calibrated Open Berlin plans (selected plans), Berlin and Brandenburg
+    PerfCase("open-berlin-1pct", "MATSim Open Berlin v6.4, 1% sample: about 52,000 agents "
+             "(residents, commercial traffic, freight); car, truck and freight on the roads, pt",
+             open_berlin="1pct", transit=True, xmx="20g"),
+    PerfCase("open-berlin-10pct", "MATSim Open Berlin v6.4, 10% sample: about 520,000 agents",
+             open_berlin="10pct", transit=True, variants=FAST, xmx="100g"),
 ]
 
 
@@ -112,7 +107,7 @@ def selected(case: PerfCase, patterns=()) -> bool:
     (every case without one), except that optional cases need a pattern
     naming their grid size."""
     if case.optional:
-        return any(str(case.grid) in p and p in case.name for p in patterns)
+        return any(_grid_km(case.grid) in p and p in case.name for p in patterns)
     return not patterns or any(p in case.name for p in patterns)
 
 
@@ -156,7 +151,7 @@ def _grid_files(case: PerfCase, d: Path) -> None:
     )
     from mobslim.formats.matsim_plans import write_population_xml
 
-    n, spacing = case.grid, 200.0
+    n, spacing = case.grid, SPACING
     # each node moved up to JITTER x spacing in x and y, so link lengths vary
     # (about 160-240 m) and routes are not ties between equal-length paths
     geo = random.Random(2)
@@ -244,21 +239,6 @@ GRID_CONFIG = """<?xml version="1.0" ?>
 """
 
 
-def _set_strategy_weights(cfg, weights: dict) -> None:
-    """Set the ``replanning`` strategies' weights by name (each must exist)."""
-    if not weights:
-        return
-    found = set()
-    for ps in cfg._module("replanning").findall("parameterset"):
-        params = {p.get("name"): p for p in ps.findall("param")}
-        name = params.get("strategyName")
-        if name is not None and name.get("value") in weights:
-            params["weight"].set("value", str(weights[name.get("value")]))
-            found.add(name.get("value"))
-    if found != set(weights):
-        raise ValueError(f"strategies not in the config: {set(weights) - found}")
-
-
 def prepare(case: PerfCase, force: bool = False) -> Path:
     """``<case>/input/config.xml`` with routed plans; returns its path."""
     from mobslim.config.matsim import MatsimConfig
@@ -277,22 +257,18 @@ def prepare(case: PerfCase, force: bool = False) -> Path:
         _grid_files(case, d)
         stamp.write_text(key)
         return cfg_path
+    if case.open_berlin:
+        from showcase import open_berlin
+
+        return open_berlin.prepare(OUT, case.open_berlin, d)
     from verification.cases import SCENARIOS
     from verification.matsim import run_matsim
 
     cfg = MatsimConfig.load(SCENARIOS / case.scenario / case.config)
     for (m, p), v in case.params.items():
         cfg.set(m, p, v)
-    if case.learn_iterations:
-        from verification.runner import _hermes_config
-
-        learn = _hermes_config(cfg) if case.learn_mobsim == "hermes" else cfg.copy()
-        learn.set("controller", "lastIteration", case.learn_iterations - 1)
-        _set_strategy_weights(learn, case.learn_weights)
-        routed = run_matsim(learn, OUT / case.name / "learning", force=force)
-    else:
-        cfg.set("controller", "lastIteration", 0)
-        routed = run_matsim(cfg, OUT / case.name / "routing", force=force)
+    cfg.set("controller", "lastIteration", 0)
+    routed = run_matsim(cfg, OUT / case.name / "routing", force=force)
     cfg.set("plans", "inputPlansFile", str(routed / "output_plans.xml.gz"))
     cfg.write(cfg_path)
     return cfg_path
@@ -354,9 +330,13 @@ def run_matsim(case: PerfCase, cfg_path: Path, label: str) -> dict:
     wall = time.perf_counter() - t0
     if code != 0 or not timings.exists():
         return {"error": f"exit {code}, see {d / 'run.log'}"}
-    runs = [int(line.split(",")[1]) / 1e9 for line in timings.read_text().splitlines()[1:]]
-    return {"time_s": min(runs), "runs_s": runs, "peak_rss_mb": rss / 1024, "process_wall_s": wall,
-            "xmx": case.xmx}
+    rows = [line.split(",") for line in timings.read_text().splitlines()[1:]]
+    runs = [int(r[1]) / 1e9 for r in rows]
+    out = {"time_s": min(runs), "runs_s": runs, "peak_rss_mb": rss / 1024, "process_wall_s": wall,
+           "xmx": case.xmx}
+    if rows and len(rows[0]) > 2:  # PerfRun counts stuck persons (DSim's runner does not)
+        out["stuck"] = int(rows[0][2])
+    return out
 
 
 def run_mobslim(case: PerfCase, cfg_path: Path, label: str) -> dict:

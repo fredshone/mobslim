@@ -171,6 +171,20 @@ def rides_of(tr, person):
 # ---------------------------------------------------------------- data model
 
 
+def test_decreasing_stop_offsets_are_raised_with_a_warning(caplog):
+    """Converted GTFS feeds have stops reached before the last one was left
+    (MATSim takes them as given): they are raised to the earlier time."""
+    stops = [("S0", 0.0, 0.0, True), ("S1", 120.0, 180.0, True),
+             ("S2", 150.0, 200.0, True),  # arrives before S1 departs
+             ("S3", 400.0, 350.0, True),  # departs before it arrives
+             ("S4", 480.0, 480.0, True)]
+    with caplog.at_level("WARNING", logger="mobslim.transit.schedule"):
+        s = corridor_transit(corridor_network(), stops=stops).schedule
+    assert s.rs_arrival.tolist() == [0.0, 120.0, 180.0, 400.0, 480.0]
+    assert s.rs_departure.tolist() == [0.0, 180.0, 200.0, 400.0, 480.0]
+    assert "2 stop offsets" in caplog.text
+
+
 def test_default_vehicle_mode_is_schedule():
     assert TransitParams().vehicles == "schedule"
 
@@ -401,6 +415,18 @@ def test_weights_fill_vehicles(vehicles, mobsim_kind):
         return
     tr = make_mobsim(weights=weights).run(scenario, EventsManager([]))
     assert tr.ride_trip.tolist() == [0, 1, 1, 1, 2]
+
+
+def test_departures_before_counts_like_a_search_per_stop():
+    from mobslim.trajectories import _departures_before
+
+    rng = np.random.default_rng(3)
+    dep_rs = rng.integers(0, 6, 400)  # route stop 6 has no departures
+    dep_time = rng.integers(0, 50, 400).astype(float) + rng.choice([0.0, 0.25], 400)
+    rs = rng.integers(0, 7, 300)
+    time = np.r_[dep_time[:100], rng.uniform(-5, 60, 199), np.inf]  # ties, misses, unboarded
+    expected = [int(np.count_nonzero(dep_time[dep_rs == k] < t)) for k, t in zip(rs, time)]
+    assert _departures_before(dep_rs, dep_time, rs, time).tolist() == expected
 
 
 def test_dwell_time_serial_doors():
