@@ -35,15 +35,16 @@ and ``N`` are above 0 (until then it holds at ``start``):
   at least ``share_min`` while innovating (below it, too few new plans to
   keep measuring). ``M`` is the stop's margin (below), so the share
   reaches ``share_min`` just as the stop rule starts counting;
-* ``"fixed"``: ``start`` throughout (a control).
+* ``"fixed"``: ``start`` throughout (a control; ``share_max`` doesn't apply).
 
 The share is at most ``share_max``. Where scores are nearly deterministic
 the noise is close to 0 and either rule gives nearly everyone innovating;
 then plans age away within an iteration (at a churn rate of ``s`` a plan's
 memory is about ``1 / s`` iterations, and a new plan waits about
 ``1 / (1 - s)`` to be run again) and no one re-runs a plan to be a
-placebo, so nothing can be measured. ``share_max = 1/2`` is the largest
-share at which a new plan is, on average, run again before it ages away.
+placebo, so nothing can be measured. ``share_max = 1/2``, the default,
+is the largest share at which a new plan is, on average, run again before
+it ages away.
 
 With ``per_kind`` (the default), each innovative strategy ``j`` has its
 own share from its own gain ``g_j``, pulled towards ``G`` as far as the
@@ -143,7 +144,7 @@ class AdaptiveShareParams:
     per_kind: bool = True  # a share per innovative strategy, from its own gain (False: one share)
     share_rule: str = "ratio"  # "ratio": G / (G + N); "excess": (G - M) / G; "fixed"
     share_min: float = 0.0  # "excess": the share while innovating is at least this
-    share_max: float = 1.0  # the share is at most this (1/2: see the module docs)
+    share_max: float = 0.5  # the share is at most this (see the module docs)
     stop_test: str = "z"  # the margin: N + z se ("z") or N ("mean")
     hold_while_noise_falls: bool = False  # the share holds while the noise falls
     z: float = 1.645  # "z": one-sided 5%

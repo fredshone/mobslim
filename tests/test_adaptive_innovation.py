@@ -218,6 +218,7 @@ def test_plan_totals_start_over_for_another_store():
 
 def policy(**kw):
     kw.setdefault("per_kind", False)  # one share unless a test asks for kinds
+    kw.setdefault("share_max", 1.0)  # uncapped unless a test asks for the cap
     return AdaptiveShare(grids.strategies(), AdaptiveShareParams(**kw))
 
 
@@ -568,9 +569,22 @@ def test_z_select_end_allows_for_the_noises_standard_error():
 def test_run_ids_name_their_stop_test():
     from experiments.adaptive_innovation.adaptive_runs import adaptive_params
 
-    assert AdaptiveShareParams().stop_test == "z" and AdaptiveShareParams().per_kind  # the defaults
+    d = AdaptiveShareParams()
+    assert d.stop_test == "z" and d.per_kind and d.share_max == 0.5  # the defaults
+    assert adaptive_params("kind-ratio-churnclock-ztest-cap50", 1500) == AdaptiveShareParams(max_iterations=1500)
     assert adaptive_params("share-ratio-churnclock-ztest", 1500).stop_test == "z"
     # ids without ztest ran the mean test before z became the default, and still do
-    assert adaptive_params("kind-ratio-churnclock", 1500).stop_test == "mean"
+    old = adaptive_params("kind-ratio-churnclock", 1500)
+    assert old.stop_test == "mean" and old.share_max == 1.0
     with pytest.raises(ValueError):
         adaptive_params("share-ratio-shareclock", 1500)  # removed
+
+
+def test_the_share_is_capped_at_one_half_by_default():
+    for per_kind in (False, True):
+        p = AdaptiveShare(grids.strategies(), AdaptiveShareParams(per_kind=per_kind))
+        p.gain, p.noise, p.churn = 4.0, 1.0, 0.5  # ratio 0.8
+        p.on_iteration_end(state(2))
+        assert p.share == pytest.approx(0.5)
+        if per_kind:
+            assert p.kind_share.sum() == pytest.approx(0.5)

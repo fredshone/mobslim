@@ -14,10 +14,12 @@ then the share rule and the clock, then options (see
   holds while the noise falls), ``ztest`` (the margin ``N + z se``, and
   select-only ends once the noise is no longer significantly above its
   floor; the policy's default, but runs without ``ztest`` in their id ran
-  the mean test, ``M = N``, and still do).
+  the mean test, ``M = N``, and still do). Likewise ``cap50`` is the
+  policy's default; ids without a cap are uncapped.
 
-``share-ratio-churnclock-ztest`` is Adaptive share as on the docs page,
-``kind-ratio-churnclock-ztest`` Adaptive per kind. Runs whose
+``share-ratio-churnclock-ztest-cap50`` is Adaptive share as on the docs
+page, ``kind-ratio-churnclock-ztest-cap50`` Adaptive per kind (the
+policy's defaults). Runs whose
 options were removed (``shareclock``: windows in innovations; ``beststop``,
 ``bestalways``: back to the best plan) and of earlier code (``aged-*``,
 ``vshare``, ...) are on disk only (see PROGRESS.md); the code before 11 Dec
@@ -47,7 +49,9 @@ def adaptive_params(method: str, max_iterations: int) -> AdaptiveShareParams:
     scope, *tokens = method.split("-")
     if scope not in SCOPES:
         raise ValueError(f"not an adaptive method: {method!r}")
-    kw: dict = {"per_kind": scope == "kind", "max_iterations": max_iterations, "stop_test": "mean"}
+    # ids name what differs from the first runs' defaults: the mean test, no cap
+    kw: dict = {"per_kind": scope == "kind", "max_iterations": max_iterations, "stop_test": "mean",
+                "share_max": 1.0}
     for t in tokens:
         if t == "ratio":
             kw["share_rule"] = "ratio"

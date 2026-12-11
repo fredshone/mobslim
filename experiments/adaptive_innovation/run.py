@@ -68,19 +68,19 @@ MODES = ("car", "pt", "walk")
 ADAPTIVE_MAX = 1500
 SCOPES = ("share", "kind")
 ADAPTIVE_GROUPS = {
-    # Adaptive share and per kind (11 Dec: fixed, one clock, the z test)
-    "adopted": [f"{c}-ratio-churnclock-ztest" for c in SCOPES],
+    # Adaptive share and per kind, the policy's defaults (11 Dec: fixed, one
+    # clock, the z test, the share at most 1/2)
+    "adopted": [f"{c}-ratio-churnclock-ztest-cap50" for c in SCOPES],
     # ... with the mean test (the gain no more than the noise; back to the floor)
-    "meantest": [f"{c}-ratio-churnclock" for c in SCOPES],
-    # the share the part of the gain that is not noise, (G - N) / G, at least 5% or 10%
+    "meantest": [f"{c}-ratio-churnclock-cap50" for c in SCOPES],
+    # controls: the share fixed at 50% (the cap) and 60%, the same stops
+    "control": ["share-fixed50-churnclock-ztest", "share-fixed60-churnclock-ztest"],
+    # the share (G - M) / G, at least 10%, holding while the noise falls
+    "excess_ztest": [f"{c}-excess10-churnclock-hold-ztest-cap50" for c in SCOPES],
+    # uncapped, before the merge of 11 Dec (on disk in results_a25ba37)
     "excess": [f"{c}-excess{p}-churnclock" for c in SCOPES for p in (5, 10)],
-    # ... holding while the noise falls (the stop's own condition)
     "hold": ["share-excess10-churnclock-hold", "share-excess5-churnclock-hold",
              "kind-excess10-churnclock-hold"],
-    # a control: the share fixed at 60% (about Adaptive share's mean), the same stop
-    "control": ["share-fixed60-churnclock", "share-fixed60-churnclock-ztest"],
-    # the excess rule with the hold and the z test
-    "excess_ztest": [f"{c}-excess10-churnclock-hold-ztest" for c in SCOPES],
 }
 
 GROUPS = {
