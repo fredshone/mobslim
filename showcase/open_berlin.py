@@ -40,7 +40,7 @@ from pathlib import Path
 VERSION = "v6.4"
 SVN = ("https://svn.vsp.tu-berlin.de/repos/public-svn/matsim/scenarios/countries/de/berlin/"
        f"berlin-{VERSION}/input/")
-GITHUB = f"https://raw.githubusercontent.com/matsim-scenarios/matsim-berlin/main/input/{VERSION}/"
+GITHUB = f"https://raw.githubusercontent.com/matsim-scenarios/matsim-berlin/{VERSION}/input/{VERSION}/"  # the release tag: main moves on
 SHARED = {  # file -> URL, for every sample
     "network.xml.gz": SVN + f"berlin-{VERSION}-network-with-pt.xml.gz",
     "transitSchedule.xml.gz": SVN + f"berlin-{VERSION}-transitSchedule.xml.gz",
@@ -78,7 +78,7 @@ def _fetch(url: str, path: Path) -> Path:
     print(f"  downloading {url}", flush=True)
     with urllib.request.urlopen(url, timeout=600) as r, open(part, "wb") as f:
         shutil.copyfileobj(r, f, length=1 << 20)
-    part.rename(path)
+    part.replace(path)
     return path
 
 
@@ -111,7 +111,7 @@ def selected_plans(source: Path, target: Path) -> set[str]:
                 dst.write(line)
             if plan_open and "</plan>" in line:
                 plan_open = False
-    target.with_name(target.name + ".part").rename(target)
+    target.with_name(target.name + ".part").replace(target)
     return types
 
 

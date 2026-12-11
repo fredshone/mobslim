@@ -99,7 +99,9 @@ class InnovationShare(ControllerListener):
     strategy of ``base``, by its relative weight, or by ``kind_share``);
     the others select (by the selection strategies' weights). ``base``'s
     weights between the two groups and its ``disable_innovation_at`` are
-    ignored. Subclasses set the share (:meth:`share_at`)."""
+    ignored. Subclasses set the share (:meth:`share_at`). ``select_only``:
+    a mask of persons who never innovate (say, freight that keeps its
+    plans), set before the run."""
 
     def __init__(self, base: StrategyManager):
         strategies = list(base.strategies)
@@ -117,6 +119,7 @@ class InnovationShare(ControllerListener):
         self.share = 0.0
         self.kind_share: Optional[np.ndarray] = None  # per innovative strategy, summing to share
         self.phase = "innovate"
+        self.select_only: Optional[np.ndarray] = None
 
     def share_at(self, iteration: int) -> float:
         """The share innovating at ``iteration``."""
@@ -127,6 +130,8 @@ class InnovationShare(ControllerListener):
         u = rng.random(n)
         v = rng.random(n)
         innovate = u < self.share_at(iteration)
+        if self.select_only is not None:
+            innovate &= ~self.select_only
         codes = np.empty(n, dtype=np.int64)
         codes[~innovate] = _pick(self.select, self.select_weights, v[~innovate])
         codes[innovate] = _pick(self.innov, self.pick_weights(), v[innovate])

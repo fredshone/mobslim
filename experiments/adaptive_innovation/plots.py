@@ -66,8 +66,8 @@ NAIVE = [
 # (label, run pattern, palette slot)
 # the innovation stop: gain not significantly above the placebos' and the placebos' not
 # falling, for one plan change per agent (see adaptive_runs)
-SHARE_RUN = "share-ratio-churnclock-ztest_L1500_s{s}"
-KIND_RUN = "kind-ratio-churnclock-ztest_L1500_s{s}"
+SHARE_RUN = "share-ratio-churnclock-ztest-cap50_L1500_s{s}"
+KIND_RUN = "kind-ratio-churnclock-ztest-cap50_L1500_s{s}"
 ADAPTIVE = [("Adaptive share", SHARE_RUN, 0), ("Adaptive per kind", KIND_RUN, 1)]
 KINDS = [("reroute", "reroute"), ("time", "time"), ("mode", "mode")]
 # final distances: (report key, column title, scale)

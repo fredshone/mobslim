@@ -62,7 +62,12 @@ FAST_WEIGHTS = (0.7, 0.1, 0.1, 0.1)  # select, reroute, mode, time: 30% innovati
 R15_WEIGHTS = (0.85, 0.05, 0.05, 0.05)  # 15% innovation
 R15_LENGTHS = (200, 300, 600, 1000, 2000)
 ANNEAL_LENGTHS = (500, 1000, 1500)  # 30% -> 4% geometric, then SELECT_TAIL select-only
-MODES = ("car", "pt", "walk")
+MODES = ("car", "pt", "walk")  # Sioux Falls's and the grid's
+# scenarios other than Sioux Falls, named by a run id's last part
+# (``fixed5_L1000_nw_s1_grid``): the multimodal grid (3,000 persons) and
+# Open Berlin v6.4's 1% and 10% samples from their initial plans
+SCENARIOS = ("grid", "berlin1pct", "berlin10pct")
+GRID_PERSONS = 3000
 # adaptive methods: ids by their parts (see adaptive_runs); capped at ADAPTIVE_MAX.
 # Runs of removed options (shareclock, beststop, bestalways) are on disk only.
 ADAPTIVE_MAX = 1500
@@ -110,18 +115,38 @@ GROUPS.update({g: [f"{m}_L{ADAPTIVE_MAX}_s{s}" for m in methods for s in SEEDS]
                for g, methods in ADAPTIVE_GROUPS.items()})
 KNOWN_METHODS = {"baseline", "reference", "refshort", "fast", "fast100", "r15", "anneal"}
 GROUPS["fixed"] = [r for g in ("reference", "refshort", "r15", "fast100", "anneal") for r in GROUPS[g]]
+# the grid: Sioux Falls's design (everyone loading the network: the
+# baseline and naive methods as MATSim would run them); <group>_grid
+GRID_GROUPS = ("baselines_nw", "naive_nw", "adopted", "meantest", "control")
+GROUPS.update({f"{g}_grid": [f"{r}_grid" for r in GROUPS[g]] for g in GRID_GROUPS})
+# Open Berlin 1%: the baseline (31% annealed linearly to 0, as Sioux Falls's)
+# over 250 to 1,000 iterations, 10% fixed and 30% -> 0 over Open Berlin's
+# 500 iterations, adaptive per kind with each stop test and one share
+BERLIN_ADAPTIVE = ("kind-ratio-churnclock-ztest-cap50", "kind-ratio-churnclock-cap50",
+                   "share-ratio-churnclock-cap50")
+GROUPS["berlin1pct"] = (
+    [f"baseline_L{n + SELECT_TAIL}_nw_s{s}_berlin1pct" for n in (1000, 500, 250) for s in SEEDS]
+    + [f"{m}_L{ADAPTIVE_MAX}_s{s}_berlin1pct" for m in BERLIN_ADAPTIVE for s in SEEDS]
+    + [f"{m}_L500_nw_s{s}_berlin1pct" for m in ("fixed10", "anneal0") for s in SEEDS])
+# Open Berlin 10%: the baseline over 500 iterations and adaptive per kind, one seed
+GROUPS["berlin10pct"] = [f"baseline_L{500 + SELECT_TAIL}_nw_s1_berlin10pct",
+                         f"kind-ratio-churnclock-ztest-cap50_L{ADAPTIVE_MAX}_s1_berlin10pct",
+                         f"kind-ratio-churnclock-cap50_L{ADAPTIVE_MAX}_s1_berlin10pct"]
 
 
 def parse_run_id(run_id: str) -> dict:
-    """``method[_L<length>][_g<grid>][_nw][_l<rule>]_s<seed>`` -> its parts
-    (``_l<rule>``: the load's rule, see ``best_plan_weights``; default its
-    default, "unit" from v11; v9 runs, in results_v9, used road km and
-    transit legs)."""
+    """``method[_L<length>][_g<grid>][_nw][_l<rule>]_s<seed>[_<scenario>]`` -> its parts
+    (``_<scenario>``: one of :data:`SCENARIOS`, default Sioux Falls;
+    ``_g<grid>``: the old grid demos of :mod:`grids`; ``_l<rule>``: the
+    load's rule, see ``best_plan_weights``; default its default, "unit" from
+    v11; v9 runs, in results_v9, used road km and transit legs)."""
     parts = run_id.split("_")
     out = {"run_id": run_id, "method": parts[0], "length": None, "seed": None, "scenario": "siouxfalls",
            "weights": True, "load": None}
     for p in parts[1:]:
-        if p == "nw":
+        if p in SCENARIOS:
+            out["scenario"] = p
+        elif p == "nw":
             out["weights"] = False
         elif p.startswith("l") and p[1:] in ("unit", "distance", "duration"):
             out["load"] = p[1:]
@@ -157,6 +182,83 @@ def published_strategies(cfg):
     return manager
 
 
+# Open Berlin's replanning for persons, which its Java code adds
+# (OpenBerlinScenario, v6.4): 31% innovation
+BERLIN_STRATEGIES = (("ChangeExpBeta", 1.0), ("ReRoute", 0.15), ("TimeAllocationMutator", 0.15),
+                     ("SubtourModeChoice", 0.15))
+# its replanningAnnealer: the innovation rate on a sigmoid from 45% to 1%
+# (halving at half the run, shape 0.01 per iteration over its 500), and none
+# in the last 10% of iterations
+BERLIN_ANNEAL = {"start": 0.45, "end": 0.01, "half": 0.5, "shape": 0.01, "length": 500, "off": 0.9}
+
+
+def berlin_config(sample: str):
+    """Open Berlin v6.4, ``sample`` ("1pct", "10pct"), from its initial
+    plans: the config ``showcase/open_berlin.py`` prepares (``prepare(out,
+    "<sample>-initial", ...)``), or ``MOBSLIM_BERLIN_<SAMPLE>`` (a config
+    file), with Open Berlin's strategies for persons (``BERLIN_STRATEGIES``)
+    added, as ``config-replanning.xml`` beside it."""
+    from mobslim.config.matsim import MatsimConfig
+
+    path = Path(os.environ.get(f"MOBSLIM_BERLIN_{sample.upper()}") or (
+        ROOT / "showcase" / "output" / "perf" / f"open-berlin-{sample}-initial" / "config.xml"))
+    if not path.exists():
+        raise SystemExit(f"No Open Berlin {sample} config at {path}: run showcase/open_berlin.py's "
+                         f"prepare for '{sample}-initial'.")
+    text = path.read_text(encoding="utf-8")
+    marker = '<module name="replanning">'
+    if marker not in text or "strategysettings" in text:
+        raise ValueError(f"{path}: expected a replanning module without strategies")
+    sets = "".join(f'\n<parameterset type="strategysettings">'
+                   f'<param name="strategyName" value="{name}"/><param name="weight" value="{w}"/>'
+                   f'</parameterset>' for name, w in BERLIN_STRATEGIES)
+    out = path.with_name("config-replanning.xml")
+    out.write_text(text.replace(marker, marker + sets, 1), encoding="utf-8")
+    return MatsimConfig.load(out)
+
+
+class Setup:
+    """A scenario's part of a run: MATSim's strategies with their weights
+    (``base``), the modes reported, and the controller."""
+
+    def __init__(self, scenario: str):
+        from mobslim import Controller
+
+        self.name = scenario
+        if scenario == "grid":
+            from experiments.adaptive_innovation import grids
+            from mobslim.scoring import CharyparNagelScorer
+
+            # the grid has no MATSim config: Sioux Falls's weights (4.1% innovation)
+            self.base = grids.strategies((0.7, 0.01, 0.01, 0.01))
+            self.modes = grids.MODES
+            self.description = f"multimodal grid, {GRID_PERSONS:,} persons"
+
+            def make(**kw):
+                return Controller(grids.scenario("multimodal", seed=1, persons=GRID_PERSONS),
+                                  scorer=CharyparNagelScorer(grids.scoring("multimodal")), **kw)
+        else:
+            cfg = siouxfalls_config() if scenario == "siouxfalls" else berlin_config(scenario[6:])
+            self.base = published_strategies(cfg)
+            self.modes = MODES if scenario == "siouxfalls" else ("car", "pt", "walk", "bike", "ride")
+            self.description = scenario
+
+            def make(**kw):
+                return Controller.from_matsim_config(cfg, **kw)
+        self.make = make
+
+    def select_only(self, controller):
+        """Persons who never innovate: in Open Berlin, freight and
+        commercial traffic (every subpopulation but ``person``), which keep
+        their initial plans (Open Berlin reroutes them); elsewhere none."""
+        if not self.name.startswith("berlin"):
+            return None
+        import numpy as np
+
+        sub = controller.scenario.population.attributes.column("subpopulation")
+        return np.array([v != "person" for v in sub.tolist()])
+
+
 def strategies_with_weights(base, weights, disable_innovation_at=None):
     """``base``'s strategies (select first, then reroute, mode, time) with new
     weights. Strategies are matched by name, so the order of ``weights`` is
@@ -177,7 +279,7 @@ def strategies_with_weights(base, weights, disable_innovation_at=None):
 
 def build(spec: dict, out: Path):
     """``(controller, policy, config dict)`` for one run."""
-    from mobslim import Controller, ControllerParams, HermesSim, HermesSimParams
+    from mobslim import ControllerParams, HermesSim, HermesSimParams
     from mobslim.replanning.innovation import (
         InnovationStatsListener,
         best_plan_weights,
@@ -191,15 +293,26 @@ def build(spec: dict, out: Path):
     weighted = "c" if spec["weights"] else None
     if method[0] in "wbc" and method[1:] in KNOWN_METHODS:
         weighted, method = method[0], method[1:]
-    if spec["scenario"] != "siouxfalls":
+    if spec["scenario"] not in ("siouxfalls",) + SCENARIOS:  # the old grid demos
         from experiments.adaptive_innovation import grids
 
         return grids.build(spec, out)
-    cfg = siouxfalls_config()
-    base = published_strategies(cfg)
+    setup = Setup(spec["scenario"])
+    base = setup.base
     policy = None
-    config = {"scenario": "siouxfalls", "mobsim": "HermesSim (defaults: stuck 10 s, no end time)"}
-    if method.startswith("fixed"):
+    config = {"scenario": setup.description, "modes": list(setup.modes),
+              "mobsim": "HermesSim (defaults: stuck 10 s, no end time)"}
+    if method.startswith("fixed") and spec["scenario"].startswith("berlin"):
+        # as below, as a share policy, which can leave freight select-only
+        from experiments.adaptive_innovation.adaptive_runs import AnnealedShare
+
+        iterations = spec["length"] or NAIVE_LENGTH
+        share = int(method[5:]) / 100
+        policy = manager = AnnealedShare(strategies_with_weights(base, FAST_WEIGHTS, None),
+                                         start=share, end=share,
+                                         innovate_until=iterations - SELECT_TAIL, linear=True)
+        config["policy"] = policy.describe()
+    elif method.startswith("fixed"):
         iterations = spec["length"] or NAIVE_LENGTH
         share = int(method[5:]) / 100
         weights = (1 - share, share / 3, share / 3, share / 3)
@@ -259,7 +372,7 @@ def build(spec: dict, out: Path):
                    "iterations_max": iterations, "seed": seed,
                    "disable_innovation_at": getattr(manager, "disable_innovation_at", None),
                    "max_plans": base.max_plans})
-    stats = InnovationStatsListener(out, MODES, policy=policy)
+    stats = InnovationStatsListener(out, setup.modes, policy=policy)
     listeners = [stats] + ([policy] if policy is not None else [])
     weights = {"w": innovator_weights, "b": best_plan_weights, "c": best_plan_weights}.get(weighted)
     if weights is best_plan_weights and spec.get("load"):
@@ -268,10 +381,15 @@ def build(spec: dict, out: Path):
     if weighted == "c":
         weights = UntilIteration(weights, iterations - SELECT_TAIL, policy)
         listeners.append(weights)
-    controller = Controller.from_matsim_config(
-        cfg, mobsim=HermesSim(HermesSimParams(), weights=weights),
-        strategies=manager,
-        params=ControllerParams(iterations=iterations, seed=seed), listeners=listeners)
+    controller = setup.make(mobsim=HermesSim(HermesSimParams(), weights=weights), strategies=manager,
+                            params=ControllerParams(iterations=iterations, seed=seed),
+                            listeners=listeners)
+    mask = setup.select_only(controller)
+    if mask is not None:
+        if not hasattr(manager, "select_only"):
+            raise ValueError(f"{method}: select-only persons need a share policy")
+        manager.select_only = mask
+        config["select_only_persons"] = int(mask.sum())
     return controller, policy, config
 
 
