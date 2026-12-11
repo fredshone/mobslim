@@ -86,6 +86,7 @@ from mobslim.mobsim._common import (
     validate,
 )
 from mobslim.mobsim._transit_tables import transit_times
+from mobslim.mobsim.base import checked_weights, person_weights
 from mobslim.planbatch import PlanBatch
 from mobslim.routing.teleport import teleport_many
 from mobslim.routing.traveltime import (
@@ -169,10 +170,19 @@ class HermesSimParams:
 
 
 class HermesSim:
-    """Whole-second queue mobsim. Stateless between runs; safe to reuse."""
+    """Whole-second queue mobsim. Stateless between runs; safe to reuse.
 
-    def __init__(self, params: HermesSimParams = HermesSimParams()):
+    ``weights``: optional ``scenario -> per-person weights or None``, called
+    each run. A person of weight ``w`` takes ``w`` PCE of the road (storage
+    and flow) and ``w`` places in a transit vehicle; weight 0 travels as a
+    probe (it queues, waits and is let through or refused like anyone, but
+    takes no capacity). ``None`` (or a ``None`` result): everyone weighs 1.
+    See :func:`~mobslim.replanning.innovation.innovator_weights`.
+    """
+
+    def __init__(self, params: HermesSimParams = HermesSimParams(), weights=None):
         self.params = params
+        self.weights = weights
         if params.backend == "rust" and _rust is None:
             raise ImportError(
                 "HermesSim backend='rust' needs the mobslim_hermes extension "
@@ -192,21 +202,26 @@ class HermesSim:
             traversal_bins: Optional[tuple[float, float]] = None,
             link_times: bool = True) -> Trajectories:
         plans = scenario.population.selected_batch()
-        return self.run_batch(scenario, plans, events, traversal_bins, link_times)
+        return self.run_batch(scenario, plans, events, traversal_bins, link_times,
+                              person_weights(self.weights, scenario))
 
     def run_batch(self, scenario: Scenario, plans: PlanBatch, events: EventsManager,
                   traversal_bins: Optional[tuple[float, float]] = None,
-                  link_times: bool = True) -> Trajectories:
+                  link_times: bool = True, weights=None) -> Trajectories:
         """Run already-encoded plans (``plans`` row ``i`` = person index ``i``).
         ``traversal_bins``, ``link_times``: see
         :func:`~mobslim.mobsim.base.run_mobsim` (the Python backend always
-        records link times)."""
+        records link times); ``weights``: per person (see the class notes),
+        ``None``: all 1."""
         if plans.n_plans != len(scenario.population):
             raise ValueError("PlanBatch must have one plan per person.")
         cfg = self.params
         if cfg.validate_routes:
             validate(scenario, plans)
         inputs, tele_distance = kernel_inputs(scenario, plans, cfg, _event_mask(events))
+        w = checked_weights(weights, plans.n_plans)
+        if w is not None:
+            inputs["plan_weight"] = w
         if self.backend != "rust":
             out = run_kernel(**inputs)
             return kernel_results(scenario, plans, events, inputs, tele_distance, out)
@@ -506,7 +521,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
                trip_link_steps, trip_capacity, trip_pce, trip_access_steps,
                trip_egress_steps, trip_parallel, door_open_steps, door_close_steps,
                trip_network, rs_network,
-               junction_delay=0):
+               junction_delay=0, plan_weight=None):
     """The reference kernel. ``rust/mobslim-hermes/src/lib.rs`` is a line-for-line port.
 
     Returns ``(act_start, act_end, leg_departure, leg_arrival, link_enter,
@@ -582,7 +597,9 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     a_link = [-1] * n_veh
     a_blocked: list = [None] * n_veh  # blocked from departing since
     a_waiting = [-1] * n_veh  # registered as a waiter on this link
-    v_pce = [1.0] * n_plans + trip_pce
+    # persons' weights (PCE on the road, passengers in a transit vehicle),
+    # then the trips' PCE
+    v_pce = (ints(plan_weight) if plan_weight is not None else [1.0] * n_plans) + trip_pce
     # links
     l_queue = [deque() for _ in range(n_links)]  # (vehicle, earliest exit)
     l_occ = [0.0] * n_links  # PCE on the link (incl. trips pulled into a stop)
@@ -603,7 +620,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     # trips
     tr_next = list(trip_k0)  # next route stop to serve
     tr_onboard: list = [[] for _ in range(n_trips)]
-    tr_load = [0] * n_trips
+    tr_load = [0.0] * n_trips  # the onboard passengers' weights
     tr_visit = [-1] * n_trips  # route stop being served (network mode)
     tr_state = [0] * n_trips
     tr_token = [0] * n_trips
@@ -888,7 +905,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
             if trips:
                 for d in trips:
                     if tr_load[d] < trip_capacity[d]:
-                        tr_load[d] += 1
+                        tr_load[d] += v_pce[p]
                         board(d, p)
                         return
             wait(k, p)
@@ -917,7 +934,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         r = a_ride[p]
         t_alight[r] = now
         tr_onboard[d].remove(p)
-        tr_load[d] -= 1
+        tr_load[d] -= v_pce[p]
         if rec[EV_LEAVE_VEH]:
             record(EV_LEAVE_VEH, p, d)
         if r + 1 < a_ride_end[p]:
@@ -994,8 +1011,9 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
             alight(d, p)
         q = waiting[k]
         while q and tr_load[d] < trip_capacity[d]:
-            tr_load[d] += 1
-            board(d, q.popleft())
+            p = q.popleft()
+            tr_load[d] += v_pce[p]
+            board(d, p)
         tr_token[d] += 1
         t = trip_stop_dep_step[trip_stop_offsets[d] + k - trip_k0[d]]
         schedule_late(max(now, t), _STOP_DEPART, (d, tr_token[d]))
@@ -1037,7 +1055,9 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
 
     def boarders(d):
         q = waiting[tr_visit[d]]
-        return bool(q) and tr_load[d] - len(tr_alight_q[d]) < trip_capacity[d]
+        if not q:
+            return False
+        return tr_load[d] - sum(v_pce[p] for p in tr_alight_q[d]) < trip_capacity[d]
 
     def open_doors(d):
         tr_state[d] = _OPENING
@@ -1069,7 +1089,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     def next_board(d):
         if boarders(d):
             p = waiting[tr_visit[d]].popleft()
-            tr_load[d] += 1
+            tr_load[d] += v_pce[p]
             tr_board_busy[d] = True
             tr_boarding[d] = p
             schedule(now + trip_access_steps[d], _BOARD_DONE, d)

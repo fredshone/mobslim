@@ -40,3 +40,10 @@ docs/_static/showcase/replay-*-obs.js
 
 # experiments
 experiments/adaptive_innovation/results/
+experiments/adaptive_innovation/results_v3/
+experiments/adaptive_innovation/results_observed/
+experiments/adaptive_innovation/results_v8/
+experiments/adaptive_innovation/results_v9_untrended/
+experiments/adaptive_innovation/results_pre_v11/
+experiments/adaptive_innovation/results_v12a/
+experiments/adaptive_innovation/results_v9/

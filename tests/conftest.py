@@ -82,16 +82,21 @@ def time_step(kind=None) -> float:
     return TIME_STEP.get(kind or DEFAULT_MOBSIM, 0.0)
 
 
-def make_mobsim(kind=None, **config):
+def make_mobsim(kind=None, weights=None, **config):
+    """``weights``: per-person mobsim weights (an array), passed as the
+    mobsim's ``weights`` callable."""
     cls, cfg = MOBSIMS[kind or DEFAULT_MOBSIM]
-    return cls(cfg(**config))
+    if weights is None:
+        return cls(cfg(**config))
+    return cls(cfg(**config), weights=lambda scenario: weights)
 
 
-def simulate(scenario: Scenario, mobsim=None, **config) -> list:
+def simulate(scenario: Scenario, mobsim=None, weights=None, **config) -> list:
     """Run ``scenario`` on ``mobsim`` (a key of ``MOBSIMS``; default
-    ``DEFAULT_MOBSIM``) and return the events."""
+    ``DEFAULT_MOBSIM``), with per-person ``weights`` if given, and return the
+    events."""
     log = EventLog()
-    make_mobsim(mobsim, **config).run(scenario, EventsManager([log]))
+    make_mobsim(mobsim, weights, **config).run(scenario, EventsManager([log]))
     return log.events
 
 

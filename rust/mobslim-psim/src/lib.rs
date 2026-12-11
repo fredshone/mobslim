@@ -175,7 +175,9 @@ struct Inputs {
     door_close: i64,
     // derived
     n_plan_links: usize,
-    v_pce: Vec<f64>,         // per vehicle: persons 1, then the trips' PCE
+    // per vehicle: the persons' weights (1 by default: PCE on the road,
+    // passengers in a transit vehicle), then the trips' PCE
+    v_pce: Vec<f64>,
     tr_rstart: Vec<usize>,   // per trip: its first route position (network mode)
     in_off: Vec<usize>, // CSR: links into each node, by link index
     in_links: Vec<u32>,
@@ -322,7 +324,7 @@ struct Shared {
     at_stop: Col<Vec<u32>>,
     // trips (owned with the trip)
     tr_next: Col<usize>, // next route stop to serve
-    tr_load: Col<i64>,
+    tr_load: Col<f64>, // the onboard passengers' weights
     tr_visit: Col<i64>, // route stop being served (network mode)
     tr_state: Col<u8>,
     tr_token: Col<u64>,
@@ -382,7 +384,7 @@ impl Shared {
             waiting: Col::new((0..n_rs).map(|_| VecDeque::new()).collect()),
             at_stop: Col::new((0..n_rs).map(|_| Vec::new()).collect()),
             tr_next: Col::new(inp.trip_k0.clone()),
-            tr_load: Col::new(vec![0; n_trips]),
+            tr_load: Col::new(vec![0.0; n_trips]),
             tr_visit: Col::new(vec![-1; n_trips]),
             tr_state: Col::new(vec![0; n_trips]),
             tr_token: Col::new(vec![0; n_trips]),
@@ -850,8 +852,8 @@ impl<'a> Part<'a> {
         if inp.rs_network[k] == 0 {
             for i in 0..n_trips_here {
                 let d = sh.at_stop.at(k)[i] as usize;
-                if (sh.tr_load.get(d) as f64) < inp.trip_capacity[d] {
-                    sh.tr_load.set(d, sh.tr_load.get(d) + 1);
+                if sh.tr_load.get(d) < inp.trip_capacity[d] {
+                    sh.tr_load.set(d, sh.tr_load.get(d) + inp.v_pce[p]);
                     self.board(d, p);
                     return;
                 }
@@ -886,7 +888,7 @@ impl<'a> Part<'a> {
         let onboard = sh.tr_onboard.at(d);
         let i = onboard.iter().position(|&x| x as usize == p).expect("passenger on board");
         onboard.remove(i);
-        sh.tr_load.set(d, sh.tr_load.get(d) - 1);
+        sh.tr_load.set(d, sh.tr_load.get(d) - self.inp.v_pce[p]);
         if self.rec[EV_LEAVE_VEH as usize] {
             self.record(EV_LEAVE_VEH, p, d);
         }
@@ -1026,9 +1028,9 @@ impl<'a> Part<'a> {
         for p in self.alighters(d, k) {
             self.alight(d, p as usize, node);
         }
-        while !sh.waiting.at(k).is_empty() && (sh.tr_load.get(d) as f64) < inp.trip_capacity[d] {
-            sh.tr_load.set(d, sh.tr_load.get(d) + 1);
+        while !sh.waiting.at(k).is_empty() && sh.tr_load.get(d) < inp.trip_capacity[d] {
             let p = sh.waiting.at(k).pop_front().unwrap() as usize;
+            sh.tr_load.set(d, sh.tr_load.get(d) + inp.v_pce[p]);
             self.board(d, p);
         }
         let token = sh.tr_token.get(d) + 1;
@@ -1054,9 +1056,11 @@ impl<'a> Part<'a> {
     unsafe fn boarders(&self, d: usize) -> bool {
         let sh = self.sh;
         let q = sh.waiting.at(sh.tr_visit.get(d) as usize);
-        !q.is_empty()
-            && ((sh.tr_load.get(d) - sh.tr_alight_q.at(d).len() as i64) as f64)
-                < self.inp.trip_capacity[d]
+        if q.is_empty() {
+            return false;
+        }
+        let alighting: f64 = sh.tr_alight_q.at(d).iter().map(|&p| self.inp.v_pce[p as usize]).sum();
+        sh.tr_load.get(d) - alighting < self.inp.trip_capacity[d]
     }
 
     unsafe fn open_doors(&mut self, d: usize, node: u32) {
@@ -1105,7 +1109,7 @@ impl<'a> Part<'a> {
         if self.boarders(d) {
             let k = sh.tr_visit.get(d) as usize;
             let p = sh.waiting.at(k).pop_front().unwrap();
-            sh.tr_load.set(d, sh.tr_load.get(d) + 1);
+            sh.tr_load.set(d, sh.tr_load.get(d) + self.inp.v_pce[p as usize]);
             sh.tr_board_busy.set(d, true);
             sh.tr_boarding.set(d, p);
             self.task(self.now + self.inp.trip_access[d], 0, d, BOARD_DONE, node, 0);
@@ -1690,7 +1694,8 @@ fn err(msg: &str) -> PyErr {
                     trip_link_offsets, trip_links, trip_link_steps, trip_capacity, trip_pce,
                     trip_access_steps, trip_egress_steps, trip_parallel, door_open_steps,
                     door_close_steps, trip_network, rs_network, rs_node, junction_delay=0,
-                    traversal_slot=0.0, traversal_slot_bin=None, link_times=true))]
+                    traversal_slot=0.0, traversal_slot_bin=None, link_times=true,
+                    plan_weight=None))]
 #[allow(clippy::too_many_arguments)]
 fn run<'py>(
     py: Python<'py>,
@@ -1747,6 +1752,7 @@ fn run<'py>(
     traversal_slot: f64,
     traversal_slot_bin: Option<PyReadonlyArray1<'py, i64>>,
     link_times: bool,
+    plan_weight: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let n_links = free_steps.as_array().len();
     let act_offsets = act_offsets.as_array().to_vec();
@@ -1827,7 +1833,16 @@ fn run<'py>(
         route_links.extend_from_slice(&trip_links);
     }
     let trip_pce = trip_pce.as_array().to_vec();
-    let mut v_pce = vec![1.0; n_plans];
+    let mut v_pce = match plan_weight {
+        Some(w) => {
+            let w = w.as_array();
+            if w.len() != n_plans || w.iter().any(|&x| !(x.is_finite() && x >= 0.0)) {
+                return Err(err("plan_weight must have one finite, non-negative weight per plan"));
+            }
+            w.to_vec()
+        }
+        None => vec![1.0; n_plans],
+    };
     v_pce.extend_from_slice(&trip_pce);
     let (in_off, in_links) = csr(n_nodes, &link_to);
     let (out_off, out_links) = csr(n_nodes, &link_from);

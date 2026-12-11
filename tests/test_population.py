@@ -217,7 +217,7 @@ def test_read_population_keep_routes_checks_endpoints(equil_scenario, tmp_path):
 # plans with scores and selection, kept routes (links and v4 nodes), pt trips
 # with stage activities, and root children that are not persons.
 _RM = '<attributes><attribute name="routingMode" class="java.lang.String">{}</attribute></attributes>'
-_V6 = f'''<?xml version="1.0" encoding="utf-8"?>
+_V6 = f"""<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">
 <population>
   <attributes><attribute name="coordinateReferenceSystem" class="java.lang.String">EPSG:0</attribute></attributes>
@@ -260,15 +260,15 @@ _V6 = f'''<?xml version="1.0" encoding="utf-8"?>
     </plan>
   </person>
 </population>
-'''
-_OBJ = '''<?xml version="1.0" encoding="utf-8"?>
+"""
+_OBJ = """<?xml version="1.0" encoding="utf-8"?>
 <objectAttributes>
   <object id="a"><attribute name="age" class="java.lang.Integer">32</attribute></object>
   <object id="b"><attribute name="carAvail" class="java.lang.String">never</attribute></object>
   <object id="c"><attribute name="age" class="java.lang.Long">5</attribute></object>
 </objectAttributes>
-'''
-_V4 = '''<?xml version="1.0" ?>
+"""
+_V4 = """<?xml version="1.0" ?>
 <!DOCTYPE plans SYSTEM "http://www.matsim.org/files/dtd/plans_v4.dtd">
 <plans>
   <person id="p1" sex="f" age="40" license="yes" car_avail="always" employed="yes">
@@ -287,7 +287,7 @@ _V4 = '''<?xml version="1.0" ?>
   </person>
   <person id="p2" employed="no"><plan><act type="h" link="1"/></plan></person>
 </plans>
-'''
+"""
 
 
 def _summary(pop, net):

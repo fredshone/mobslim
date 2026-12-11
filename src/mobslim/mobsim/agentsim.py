@@ -82,6 +82,7 @@ from mobslim.mobsim._common import (
     round_steps,
     validate,
 )
+from mobslim.mobsim.base import checked_weights, person_weights
 from mobslim.planbatch import PlanBatch
 from mobslim.scenario import Scenario
 from mobslim.trajectories import Trajectories
@@ -120,8 +121,9 @@ class AgentSimParams:
 class AgentSim:
     """Agent-driven queue mobsim. Stateless between runs; safe to reuse."""
 
-    def __init__(self, params: AgentSimParams = AgentSimParams()):
+    def __init__(self, params: AgentSimParams = AgentSimParams(), weights=None):
         self.params = params
+        self.weights = weights  # scenario -> per-person weights (see mobslim.mobsim.base)
 
     sums_traversals = True  # takes ``traversal_bins`` (see run_mobsim)
 
@@ -133,15 +135,18 @@ class AgentSim:
         always records link times and leaves the sums to
         :meth:`Trajectories.traversal_aggregate`, with the same result."""
         plans = scenario.population.selected_batch()
-        return self.run_batch(scenario, plans, events)
+        return self.run_batch(scenario, plans, events, person_weights(self.weights, scenario))
 
-    def run_batch(self, scenario: Scenario, plans: PlanBatch, events: EventsManager) -> Trajectories:
-        """Run already-encoded plans (``plans`` row ``i`` = person index ``i``)."""
+    def run_batch(self, scenario: Scenario, plans: PlanBatch, events: EventsManager,
+                  weights=None) -> Trajectories:
+        """Run already-encoded plans (``plans`` row ``i`` = person index ``i``),
+        with per-person ``weights`` (``None``: all 1)."""
         if plans.n_plans != len(scenario.population):
             raise ValueError("PlanBatch must have one plan per person.")
+        weights = checked_weights(weights, plans.n_plans)
         if self.params.validate_routes:
             validate(scenario, plans)
-        return _AgentSimRun(scenario, plans, events, self.params).run()
+        return _AgentSimRun(scenario, plans, events, self.params, weights).run()
 
 
 def _next_tick(since: float, interval: float, after: float) -> float:
@@ -170,7 +175,7 @@ _MAX_CHAIN = 256  # longest blocking chain walked before settling for a looser b
 class _Agent:
     __slots__ = ("index", "act", "last_act", "leg", "rpos", "rend", "link", "earliest",
                  "transition", "blocked_since", "retry_at", "distance", "done",
-                 "ride", "ride_end", "has_stale")
+                 "ride", "ride_end", "has_stale", "pce")
     is_trip = False  # transit vehicles are ``_agentsim_transit._Trip``
 
     def __init__(self, index: int, first_act: int, last_act: int, transition):
@@ -190,6 +195,7 @@ class _Agent:
         self.ride = 0  # current pt ride (global index)
         self.ride_end = 0
         self.has_stale = False  # displaced by a trip with its exit still pending
+        self.pce = 1.0  # the person's weight: PCE of a car, places in a transit vehicle
 
 
 class _Link:
@@ -232,7 +238,7 @@ class _AgentSimRun(_TransitMixin):
     """
 
     def __init__(self, scenario: Scenario, plans: PlanBatch, events: EventsManager,
-                 cfg: AgentSimParams):
+                 cfg: AgentSimParams, weights=None):
         self.scenario = scenario
         self.plans = plans
         self.cfg = cfg
@@ -292,6 +298,9 @@ class _AgentSimRun(_TransitMixin):
         end_activity = _AgentSimRun._end_activity
         self.agents = [_Agent(i, offsets[i], offsets[i + 1] - 1, end_activity)
                        for i in range(plans.n_plans)]
+        if weights is not None:
+            for agent, w in zip(self.agents, weights.tolist()):
+                agent.pce = w
         self.n_persons = plans.n_plans
         self.transit = scenario.transit
         if self.transit is not None:
@@ -562,7 +571,7 @@ class _AgentSimRun(_TransitMixin):
         earliest = agent.earliest = now + link.free_time
         if agent.rpos + 1 < agent.rend:  # crosses a junction after it
             earliest = agent.earliest = earliest + self.junction
-        link.occupied += 1.0
+        link.occupied += agent.pce
         queue = link.queue
         queue.append(agent)
         if len(queue) == 1:  # head of the queue: schedule its exit
@@ -593,8 +602,8 @@ class _AgentSimRun(_TransitMixin):
         queue.popleft()
         if self.on_leave:
             fire(self.on_leave, LinkLeave(now, agent.index, link.index))
-        link.occupied -= 1.0
-        nft = link.next_flow_time = self._next_flow_time(link, agent)
+        link.occupied -= agent.pce
+        nft = link.next_flow_time = self._next_flow_time(link, agent, agent.pce)
         if queue:
             successor = queue[0]
             if successor.is_trip:
@@ -612,7 +621,7 @@ class _AgentSimRun(_TransitMixin):
         earliest = agent.earliest = now + nxt.free_time
         if next_pos + 1 < agent.rend:  # crosses a junction after it
             earliest = agent.earliest = earliest + self.junction
-        nxt.occupied += 1.0
+        nxt.occupied += agent.pce
         nqueue = nxt.queue
         nqueue.append(agent)
         if len(nqueue) == 1:
@@ -627,8 +636,8 @@ class _AgentSimRun(_TransitMixin):
         if self.on_leave:
             fire(self.on_leave, LinkLeave(now, agent.index, link.index))
         agent.link = None
-        link.occupied -= 1.0
-        nft = link.next_flow_time = self._next_flow_time(link, agent)
+        link.occupied -= agent.pce
+        nft = link.next_flow_time = self._next_flow_time(link, agent, agent.pce)
         if queue:  # the next vehicle becomes the head
             successor = queue[0]
             if successor.is_trip:

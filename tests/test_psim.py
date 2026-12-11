@@ -56,12 +56,17 @@ def grid():
     return route_scenario(Scenario(net, Population.from_plans(plans)))
 
 
-def run(scenario, node_part=None, **params):
+def run(scenario, node_part=None, weights=None, **params):
     log = EventLog()
     sim = PSim(PSimParams(**params))
     tr = sim.run_batch(scenario, scenario.population.selected_batch(), EventsManager([log]),
-                       node_part=node_part)
+                       node_part=node_part, weights=weights)
     return tr, [repr(e) for e in log.events]
+
+
+def random_weights(n, seed):
+    """Weights as best_plan_weights gives them, and probes (0) and heavies."""
+    return np.random.default_rng(seed).choice([0.0, 0.5, 1.0, 1.37, 2.0], size=n)
 
 
 def assert_same(a, b):
@@ -153,6 +158,16 @@ def test_partition_nodes_is_balanced_and_complete(grid):
         assert load.max() <= weight.sum() / k + weight.max()
 
 
+@needs_rust
+@pytest.mark.parametrize("case", ["congested", "short stuck"])
+def test_rust_matches_python_with_weights(grid, case):
+    w = random_weights(len(grid.population), 1)
+    ref = run(grid, backend="python", weights=w, **CASES[case])
+    assert ref[0].leg_arrival.tolist() != run(grid, backend="python", **CASES[case])[0].leg_arrival.tolist()
+    for threads in (1, 3):
+        assert_same(ref, run(grid, backend="rust", threads=threads, weights=w, **CASES[case]))
+
+
 TRANSIT_FIELDS = ("ride_wait_start", "ride_board", "ride_alight", "ride_trip")
 
 
@@ -182,6 +197,15 @@ def transit_grid(request):
 
     vehicles, blocking, rail = request.param
     return transit_grid(1, vehicles, blocking, rail=rail)
+
+
+@needs_rust
+def test_transit_rust_matches_python_with_weights(transit_grid):
+    w = random_weights(len(transit_grid.population), 2)
+    ref = run(transit_grid, backend="python", weights=w, **TRANSIT_CASES["congested"])
+    for threads in (1, 3):
+        assert_same_transit(ref, run(transit_grid, backend="rust", threads=threads, weights=w,
+                                     **TRANSIT_CASES["congested"]))
 
 
 @needs_rust

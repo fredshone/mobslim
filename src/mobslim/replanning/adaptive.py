@@ -1,217 +1,369 @@
 """Adaptive innovation: replanning that sets its own innovation share and
 decides when the run is finished.
 
-Two policies, both a :class:`~mobslim.listeners.ControllerListener` (they
-learn from each iteration's raw scores) and a strategy chooser for
-:class:`~mobslim.replanning.VectorRunner` (``choose_many``: each person's
-strategy for the next replanning). Pass one as the controller's
-``strategies`` *and* as a listener.
+:class:`AdaptiveShare` is both the controller's strategy chooser
+(``choose_many``, for :class:`~mobslim.replanning.VectorRunner`) and a
+:class:`~mobslim.listeners.ControllerListener` (it learns from each
+iteration's raw scores): pass it as the controller's ``strategies`` *and*
+as a listener. Every iteration it measures
 
-:class:`AdaptiveShare`
-    The share of persons who innovate is set each iteration by comparing
-    the **gain** of this iteration's innovations (how much new plans beat
-    their owners' best plans) with the **drift** of re-run plans (how much
-    unchanged plans' scores moved: the noise innovation has to beat)::
+* the **gain** ``G``: how much new plans improve on the best plan their
+  owner had. Every new plan is tracked while it is in memory. Its first
+  score only decides whether it beat the best (it was chosen on it, so it
+  is biased): one that didn't is worth 0 at once, one that did waits for
+  its next run. From then on its gain is the mean of its later scores less
+  the best it beat, at least 0 (the person can always go back to that best),
+  revised on every run (a loser tried again too); a plan dropped from
+  memory keeps its last value;
+* the **noise** ``N``: the same for **placebos**, re-runs of a best plan
+  taken as new plans (its score this iteration the first score, the stored
+  score before it the one to beat). Their true gain is 0, and they are
+  tracked, floored and aged exactly as new plans, so ``N`` is what the
+  gain measure gives for plans that are no better;
+* the **churn rate**: the share of persons running another plan than last
+  iteration (a new one, or a switch between remembered ones).
 
-        ratio_t = EMA(mean gain) / EMA(mean |drift|)
-        share_{t+1} = clip(share_t * exp(eta * (log ratio_t - log target)),
-                           share_min, share_max)
+Both means weigh each tracked plan by its age: 1 when made, times
+``1 - churn`` every iteration, so each pools about the last plan change per
+person, at any rate. Placebos are drawn at the churn rate too.
 
-    Innovators pick an innovative strategy by the base manager's relative
-    weights; everyone else selects (ChangeExpBeta). Once EMA(gain) has been
-    below ``epsilon`` for ``patience`` iterations (or, with
-    ``cool_when_pinned``, the share has been at ``share_min`` that long), the
-    share ramps linearly
-    to 0 over ``ramp`` iterations, then the run continues select-only until
-    the scores and mode shares are stable (see :class:`StabilityRule`), for
-    at least ``min_select_fraction`` of the iterations so far and
-    ``min_select_iterations``, and stops.
+**The share** (``share_rule``) innovating next iteration, once both ``G``
+and ``N`` are above 0 (until then it holds at ``start``):
 
-:class:`AgentBandit`
-    The same budget (share x persons), spent per person: each person keeps a
-    discounted scorecard of the gains each innovative strategy brought them,
-    shrunk towards the population's average while they have little data
-    (``k`` pseudo-observations). Each iteration every person draws a
-    plausible gain per strategy (Thompson sampling), divides it by the
-    strategy's disruption weight, and bids their best draw; the top bidders
-    innovate with their best strategy, ``explore`` of the budget goes to
-    random persons with random strategies.
+* ``"ratio"``: ``G / (G + N)``;
+* ``"excess"``: ``(G - M) / G``, the part of the gain that is not noise,
+  at least ``share_min`` while innovating (below it, too few new plans to
+  keep measuring). ``M`` is the stop's margin (below), so the share
+  reaches ``share_min`` just as the stop rule starts counting;
+* ``"fixed"``: ``start`` throughout (a control).
 
-See ``experiments/adaptive_innovation/PLAN.md`` for the design and
-:mod:`mobslim.replanning.innovation` for how gain and drift are measured.
+The share is at most ``share_max``. Where scores are nearly deterministic
+the noise is close to 0 and either rule gives nearly everyone innovating;
+then plans age away within an iteration (at a churn rate of ``s`` a plan's
+memory is about ``1 / s`` iterations, and a new plan waits about
+``1 / (1 - s)`` to be run again) and no one re-runs a plan to be a
+placebo, so nothing can be measured. ``share_max = 1/2`` is the largest
+share at which a new plan is, on average, run again before it ages away.
+
+With ``per_kind`` (the default), each innovative strategy ``j`` has its
+own share from its own gain ``g_j``, pulled towards ``G`` as far as the
+kinds can't be told apart (empirical Bayes, :meth:`AdaptiveShare.gain_shrunk`), weighted
+by its strategy weight ``w_j`` (the weights summing to 1): ``"ratio"``:
+``w_j g_j / (N + sum_k w_k g_k)``; ``"excess"``: ``w_j (g_j - M)+ /
+sum_k w_k g_k``. Kinds that gain alike innovate exactly as one share would.
+
+**Innovation stops** once the gain is no more than the margin ``M``, with
+the noise no longer falling (no lower than one window ago), for one
+window. ``M`` is ``N`` plus ``z`` standard errors of ``G - N`` (from the
+tracked plans' weights; ``stop_test="z"``, the default), so innovation
+goes on only while the gain is significantly above the noise;
+``stop_test="mean"``: ``M = N``. A window is one plan change per person:
+each iteration adds the churn rate. So one clock, the churn rate, ages the
+tracked plans, draws the placebos and times the stop.
+
+``hold_while_noise_falls``: the share holds too while the noise is
+falling (early on, the network settling from the initial plans lifts every
+re-run's score, so gain and noise can't be compared; the stop rule's own
+condition, applied to the share).
+
+**Select-only** follows, with each person's selection strategies, until
+the noise is no longer significantly above its value when innovation
+stopped (``z`` of its standard errors; ``stop_test="mean"``: back to that
+value); then the run ends (``state.stop``).
+
+Plans are known by their stored score (plan ids change when the store is
+compacted), read after the controller has written it; two plans of one
+person with exactly the same stored score count as one.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass, field
-from typing import Optional, Sequence
+from dataclasses import asdict, dataclass
+from typing import Optional
 
 import numpy as np
 
 from mobslim.listeners import ControllerListener, IterationState
-from mobslim.replanning.innovation import measure, mode_shares
+from mobslim.replanning.innovation import measure
+from mobslim.replanning.strategy import StrategyManager
+
+SHARE_RULES = ("ratio", "excess", "fixed")
+STOP_TESTS = ("mean", "z")
 
 
-@dataclass(frozen=True)
-class StabilityRule:
-    """Over the last ``window`` iterations the mean executed score varies
-    (max - min) by less than ``score_tol`` of its mean, and every mode share
-    by less than ``share_tol``."""
+class InnovationShare(ControllerListener):
+    """A strategy chooser for :class:`~mobslim.replanning.VectorRunner`: a
+    share of persons, drawn at random, innovate (each with an innovative
+    strategy of ``base``, by its relative weight, or by ``kind_share``);
+    the others select (by the selection strategies' weights). ``base``'s
+    weights between the two groups and its ``disable_innovation_at`` are
+    ignored. Subclasses set the share (:meth:`share_at`)."""
 
-    window: int = 20
-    score_tol: float = 0.001
-    share_tol: float = 0.005
-
-    def holds(self, scores: Sequence[float], shares: Sequence[dict]) -> bool:
-        if len(scores) < self.window:
-            return False
-        s = np.asarray(scores[-self.window:], dtype=float)
-        if not np.isfinite(s).all():
-            return False
-        if s.max() - s.min() >= self.score_tol * max(abs(s.mean()), 1e-9):
-            return False
-        recent = shares[-self.window:]
-        for mode in recent[-1]:
-            v = np.array([r.get(mode, np.nan) for r in recent], dtype=float)
-            if np.isnan(v).any() or v.max() - v.min() >= self.share_tol:
-                return False
-        return True
-
-
-@dataclass(frozen=True)
-class AdaptiveShareParams:
-    start: float = 0.3
-    share_max: float = 0.4
-    share_min: float = 0.02
-    eta: float = 0.2
-    ema: float = 0.2  # weight of the newest value
-    target: float = 1.0  # gain / drift ratio at which the share holds
-    epsilon: float = 0.0  # gain (utils) below which innovation is done
-    patience: int = 20  # iterations below epsilon before cooling
-    cool_when_pinned: bool = False  # also cool after patience iterations at share_min
-    ramp: int = 20  # iterations from the share to 0
-    min_select_fraction: float = 0.05  # select-only iterations, of all so far
-    min_select_iterations: int = 0  # and at least this many
-    max_iterations: int = 1000  # hard cap (cooling is forced in time to finish)
-    drift_floor: float = 1e-6  # a deterministic simulation has no drift
-    stability: StabilityRule = field(default_factory=StabilityRule)
-    modes: tuple = ("car", "pt", "walk")
-
-
-class AdaptiveShare(ControllerListener):
-    """See the module docs. ``base``: a ``StrategyManager`` whose selection
-    strategies and innovative strategies (with their relative weights) are
-    used; its own weights between the two groups and its
-    ``disable_innovation_at`` are ignored."""
-
-    def __init__(self, base, params: AdaptiveShareParams = AdaptiveShareParams()):
-        self.base = base
-        self.params = params
-        self.max_plans = base.max_plans
-        self.removal_selector = base.removal_selector
-        self.disable_innovation_at = None
+    def __init__(self, base: StrategyManager):
         strategies = list(base.strategies)
         self.innov = [k for k, (_, s) in enumerate(strategies) if s.is_innovative]
         self.select = [k for k, (_, s) in enumerate(strategies) if not s.is_innovative]
         if not self.innov or not self.select:
-            raise ValueError("AdaptiveShare needs innovative and selection strategies.")
+            raise ValueError("an innovation share needs innovative and selection strategies")
         self.innov_weights = np.array([strategies[k][0] for k in self.innov], dtype=float)
         self.select_weights = np.array([strategies[k][0] for k in self.select], dtype=float)
         self.names = [s.name for _, s in strategies]
-        self.share = params.start
+        self.base = base
+        self.max_plans = base.max_plans
+        self.removal_selector = base.removal_selector
+        self.disable_innovation_at = None
+        self.share = 0.0
+        self.kind_share: Optional[np.ndarray] = None  # per innovative strategy, summing to share
         self.phase = "innovate"
-        self.ema_gain: Optional[float] = None
-        self.ema_drift: Optional[float] = None
-        self.ratio: Optional[float] = None
-        self.below = 0
-        self.pinned = 0
-        self.cool_start: Optional[int] = None
-        self.cool_from = 0.0
-        self.select_start: Optional[int] = None
-        self.stopped_at: Optional[int] = None
-        self.scores: list[float] = []
-        self.shares: list[dict] = []
-        self.controller = None
-        self.sample = None
 
-    # ------------------------------------------------------------ choosing
+    def share_at(self, iteration: int) -> float:
+        """The share innovating at ``iteration``."""
+        return self.share
+
     def choose_many(self, iteration: int, rng, n: int, population=None) -> np.ndarray:
-        """Each person's strategy (index into ``base.strategies``)."""
+        """Each person's strategy (an index into ``base.strategies``)."""
         u = rng.random(n)
         v = rng.random(n)
-        innovate = self.innovators(iteration, rng, n, u, population)
+        innovate = u < self.share_at(iteration)
         codes = np.empty(n, dtype=np.int64)
-        sel = ~innovate
-        codes[sel] = _pick(self.select, self.select_weights, v[sel])
-        rows = np.flatnonzero(innovate)
-        codes[rows] = self.innovation_strategies(rows, v[rows], rng)
+        codes[~innovate] = _pick(self.select, self.select_weights, v[~innovate])
+        codes[innovate] = _pick(self.innov, self.pick_weights(), v[innovate])
         return codes
 
-    def innovators(self, iteration, rng, n, u, population) -> np.ndarray:
-        return u < self.share
+    def pick_weights(self) -> np.ndarray:
+        """Relative weights of the innovative strategies for innovators."""
+        ks = self.kind_share
+        return ks if ks is not None and ks.sum() > 0 else self.innov_weights
 
-    def innovation_strategies(self, rows, v, rng) -> np.ndarray:
-        return _pick(self.innov, self.innov_weights, v)
+
+@dataclass(frozen=True)
+class AdaptiveShareParams:
+    start: float = 0.5  # the share until gain and noise are measured (and "fixed"'s)
+    per_kind: bool = True  # a share per innovative strategy, from its own gain (False: one share)
+    share_rule: str = "ratio"  # "ratio": G / (G + N); "excess": (G - M) / G; "fixed"
+    share_min: float = 0.0  # "excess": the share while innovating is at least this
+    share_max: float = 1.0  # the share is at most this (1/2: see the module docs)
+    stop_test: str = "z"  # the margin: N + z se ("z") or N ("mean")
+    hold_while_noise_falls: bool = False  # the share holds while the noise falls
+    z: float = 1.645  # "z": one-sided 5%
+    max_iterations: int = 1500  # hard cap
+    select_reserve: int = 100  # innovation stops at the latest this many before the cap
+
+
+class AdaptiveShare(InnovationShare):
+    """See the module docs. ``base``: a ``StrategyManager`` whose selection
+    and innovative strategies (with their relative weights) are used."""
+
+    def __init__(self, base: StrategyManager, params: AdaptiveShareParams = AdaptiveShareParams()):
+        super().__init__(base)
+        p = self.params = params
+        for name, value, allowed in (("share_rule", p.share_rule, SHARE_RULES),
+                                     ("stop_test", p.stop_test, STOP_TESTS)):
+            if value not in allowed:
+                raise ValueError(f"unknown {name} {value!r}; one of {allowed}")
+        if not 0 < p.start < 1:  # at 0 no new plans, at 1 no re-runs (no placebos)
+            raise ValueError("start must be between 0 and 1")
+        if not 0 <= p.share_min < p.share_max <= 1:
+            raise ValueError("need 0 <= share_min < share_max <= 1")
+        if p.share_rule == "excess" and p.share_min <= 0:
+            # at 0 nothing new is made: the gain stops being measured
+            raise ValueError("the excess rule needs share_min > 0")
+        self.weights = self.innov_weights / self.innov_weights.sum()
+        self.share = p.start
+        if p.per_kind:
+            self.kind_share = p.start * self.weights
+        self.aged = AgedPlans(len(self.innov))  # the new plans, per kind
+        self.placebo = AgedPlans(1)
+        self.gain: Optional[float] = None  # G
+        self.noise: Optional[float] = None  # N
+        self.se = 0.0  # standard error of G - N
+        self.se_noise = 0.0  # standard error of N
+        self.kind_gain = np.full(len(self.innov), np.nan)  # each kind's own G
+        self.kind_totals = np.zeros((4, len(self.innov)))  # per kind: weight, sum, sum of squares, sum of w^2
+        self.churn = 0.0
+        self.clock = 0.0  # the churn rate summed while innovating
+        self.history: list[tuple[float, Optional[float]]] = []  # (clock, N) at each iteration's end
+        self.waited = 0.0  # the clock since the stop condition began to hold
+        self.noise_floor: Optional[float] = None  # N when innovation stopped
+        self.select_start: Optional[int] = None
+        self.stopped_at: Optional[int] = None
+        self.controller = None
+        self.seed = 0
+        self.prev_key: Optional[np.ndarray] = None  # each person's stored score after last iteration
 
     # ------------------------------------------------------------ learning
     def on_startup(self, controller) -> None:
         self.controller = controller
+        self.seed = int(getattr(getattr(controller, "params", None), "seed", 0))
 
     def on_scored(self, state: IterationState, scores) -> None:
         if state.iteration == 0 or self.controller is None:
-            self.sample = None
             return
-        s = self.sample = measure(state.scenario.population, scores, self.controller.runner)
-        a = self.params.ema
-        gain = s.gain
-        g = gain[~np.isnan(gain)]
-        if len(g):
-            # the plain mean: the median is 0 once most innovations fail
-            # (and so is a mean clipped at a high quantile); single lucky
-            # scores move a mean over thousands of innovators very little
-            gm = float(g.mean())
-            self.ema_gain = gm if self.ema_gain is None else (1 - a) * self.ema_gain + a * gm
-        d = s.drift[s.rerun]
-        if len(d):
-            dm = float(np.abs(d).mean())
-            self.ema_drift = dm if self.ema_drift is None else (1 - a) * self.ema_drift + a * dm
-        self.learn(s)
+        population = state.scenario.population
+        s = measure(population, scores, self.controller.runner)
+        old = population.selected_scores()
+        changed = s.innovated.copy()
+        if self.prev_key is not None and len(self.prev_key) == len(old):
+            changed |= old != self.prev_key  # NaN (a new plan) counts as a change
+        self.churn = float(changed.mean()) if len(changed) else 0.0
+        self._track(s, population, old, state.iteration)
 
-    def learn(self, sample) -> None:
-        """Per-person learning (none here)."""
+    def on_scoring(self, state: IterationState) -> None:
+        """The stored scores are written: they identify the plans run."""
+        stored = state.scenario.population.selected_scores()
+        for table in (self.aged, self.placebo):
+            table.commit(stored)
+        self.prev_key = stored
+
+    def _track(self, s, population, old: np.ndarray, iteration: int) -> None:
+        """Ages the tracked plans, adds this iteration's runs, new plans and
+        placebos, and sets ``gain``, ``noise``, ``se`` and the per-kind
+        totals from them."""
+        n = len(old)
+        scores = population.scores
+        a = self.churn
+        k_max = max(scores.shape[1], self.max_plans or 1) + 1
+        for table in (self.aged, self.placebo):
+            table.start(n, k_max, scores, a)
+            table.run_again(old, s.rerun, s.new_score)
+        rows, kind = self._new_plans(s)
+        self.aged.add(rows, s.new_score[rows], s.best_before[rows], kind[rows])
+        # placebos: at the churn rate, persons who re-ran their best plan (not
+        # already a placebo): this score its first, the stored one the one to beat
+        with np.errstate(all="ignore"):
+            best = np.max(np.where(np.isnan(scores), -np.inf, scores), axis=1) if scores.shape[1] else old
+        draw = np.random.default_rng([self.seed, iteration, 7]).random(n) < a
+        rows = np.flatnonzero(s.rerun & (old >= best) & ~self.placebo.holds(old) & draw)
+        self.placebo.add(rows, s.new_score[rows], old[rows], np.zeros(len(rows), dtype=np.int16))
+        t = self.kind_totals = self.aged.totals()
+        with np.errstate(all="ignore"):
+            self.kind_gain = np.where(t[0] > 0, t[1] / t[0], np.nan)
+        pooled = t.sum(axis=1)
+        placebo = self.placebo.totals().sum(axis=1)
+        if pooled[0] > 0:
+            self.gain = float(pooled[1] / pooled[0])
+        if placebo[0] > 0:
+            self.noise = float(placebo[1] / placebo[0])
+        self.se_noise = math.sqrt(_variance_of_mean(placebo))
+        self.se = math.sqrt(_variance_of_mean(pooled) + self.se_noise ** 2)
+
+    def _new_plans(self, s):
+        """``(rows, kind)``: the persons with a new plan made by an
+        innovative strategy and a best to beat, and every person's kind
+        (index into ``innov``; -1: none)."""
+        index = {name: k for k, name in enumerate(self.names)}
+        to_kind = {k: j for j, k in enumerate(self.innov)}
+        code_kind = np.array([to_kind.get(index.get(name, -1), -1) for name in s.names] + [-1],
+                             dtype=np.int16)
+        kind = code_kind[np.where(s.choice >= 0, s.choice, len(s.names))]
+        return np.flatnonzero(s.innovated & ~np.isnan(s.best_before) & (kind >= 0)), kind
+
+    # ------------------------------------------------------------ deciding
+    def margin(self) -> float:
+        """What the gain has to beat: the noise, plus ``z`` standard errors
+        of ``G - N`` with ``stop_test="z"``."""
+        return self.noise + (self.params.z * self.se if self.params.stop_test == "z" else 0.0)
+
+    def measured(self) -> bool:
+        return self.gain is not None and self.noise is not None and self.gain > 0 and self.noise > 0
 
     def on_iteration_end(self, state: IterationState) -> None:
         p = self.params
-        it = state.iteration
-        self.scores.append(state.metrics.get("score_executed", np.nan))
-        self.shares.append(mode_shares(state.metrics, p.modes))
-        nxt = it + 1
-        reserve = p.ramp + max(p.stability.window, p.min_select_iterations,
-                               math.ceil(p.min_select_fraction * p.max_iterations))
+        it, nxt = state.iteration, state.iteration + 1
         if self.phase == "innovate":
-            if self.ema_gain is not None and self.ema_drift is not None:
-                self.ratio = self.ema_gain / max(self.ema_drift, p.drift_floor)
-                step = p.eta * (math.log(max(self.ratio, 1e-9)) - math.log(p.target))
-                self.share = float(np.clip(self.share * math.exp(step), p.share_min, p.share_max))
-                self.below = self.below + 1 if self.ema_gain < p.epsilon else 0
-                self.pinned = self.pinned + 1 if self.share <= p.share_min + 1e-12 else 0
-            pinned = p.cool_when_pinned and self.pinned >= p.patience
-            if self.below >= p.patience or pinned or nxt >= p.max_iterations - reserve:
-                self.phase, self.cool_start, self.cool_from = "cool", nxt, self.share
-        if self.phase == "cool":
-            k = nxt - self.cool_start + 1
-            self.share = max(0.0, self.cool_from * (1 - k / p.ramp))
-            if self.share <= 0:
+            tick = self.churn  # iteration 0: 0 (no replanning)
+            self.clock += tick
+            self.history.append((self.clock, self.noise))
+            if self.measured():
+                stable = self._noise_stable()
+                done = self.gain <= self.margin() and stable
+                self.waited = self.waited + tick if done else 0.0
+                if stable or not p.hold_while_noise_falls:
+                    self.update_share()
+            if self.waited >= 1.0 or nxt >= p.max_iterations - p.select_reserve:
                 self.phase, self.select_start, self.share = "select", nxt, 0.0
+                if self.kind_share is not None:
+                    self.kind_share = np.zeros_like(self.kind_share)
+                self.noise_floor = self.noise
         elif self.phase == "select":
-            n_select = it - self.select_start + 1
-            need = max(p.stability.window, p.min_select_iterations,
-                       math.ceil(p.min_select_fraction * (it + 1)))
-            if n_select >= need and p.stability.holds(self.scores, self.shares):
+            if self._settled():
                 self.stop(state, it)
         if self.stopped_at is None and nxt >= p.max_iterations:
             self.stop(state, it)
+
+    def _settled(self) -> bool:
+        """Select-only: the noise is back to its value when innovation
+        stopped (``stop_test="z"``: no longer significantly above it)."""
+        if self.noise is None or self.noise_floor is None:
+            return False
+        z = self.params.z * self.se_noise if self.params.stop_test == "z" else 0.0
+        return self.noise - z <= self.noise_floor
+
+    def _noise_stable(self) -> bool:
+        """The noise is no lower than one window (one plan change per
+        person) ago."""
+        clock, now = self.history[-1]
+        for c, then in reversed(self.history[:-1]):
+            if c <= clock - 1.0:
+                return then is not None and now is not None and now >= then
+        return False
+
+    def update_share(self) -> None:
+        """The share for the next iteration (gain and noise measured)."""
+        p = self.params
+        if p.share_rule == "fixed":
+            return
+        g_all, noise, m = self.gain, self.noise, self.margin()
+        if self.kind_share is None:
+            if p.share_rule == "ratio":
+                share = g_all / (g_all + noise)
+            else:
+                share = max(p.share_min, (g_all - m) / g_all)
+            self.share = min(share, p.share_max)
+            return
+        g = self.gain_shrunk()
+        g = np.where(np.isnan(g), g_all, g)  # no gain of its own yet: the pooled
+        wg = self.weights * g
+        if p.share_rule == "ratio":
+            ks = wg / (noise + wg.sum())
+        else:
+            ks = self.weights * np.maximum(g - m, 0.0) / max(wg.sum(), 1e-300)
+            total = ks.sum()
+            if total < p.share_min:
+                ks = ks * (p.share_min / total) if total > 0 else p.share_min * self.weights
+        if ks.sum() > p.share_max:
+            ks = ks * (p.share_max / ks.sum())
+        self.kind_share = ks
+        self.share = float(ks.sum())
+
+    def gain_shrunk(self) -> np.ndarray:
+        """Per kind, its mean gain pulled towards the pooled mean (empirical
+        Bayes, method of moments): kind ``j``'s weight on its own mean is
+        ``tau2 / (tau2 + se_j^2)``, where ``se_j^2`` is the variance of its
+        mean (its gains' variance over their weighted count) and ``tau2``
+        how much the kinds' true means differ: the spread of their means
+        less what their standard errors alone would give, at least 0. Kinds
+        the data can't tell apart share the pooled mean; a kind not tried
+        lately (its weight ageing) drifts back to it. NaN before any gain
+        is resolved."""
+        n, total, sq = self.kind_totals[:3]
+        n_all = n.sum()
+        if n_all <= 0:
+            return np.full(len(self.innov), np.nan)
+        pooled = total.sum() / n_all
+        some = n >= 1
+        nk = np.maximum(n, 1.0)
+        mean = np.where(some, total / nk, pooled)
+        var = np.maximum(sq / nk - mean ** 2, 0.0)
+        se2 = np.where(some, var / nk, np.inf)
+        k = int(some.sum())
+        if k < 2:
+            return np.full(len(self.innov), pooled)
+        m = mean[some]
+        tau2 = max(float(((m - m.mean()) ** 2).sum() / (k - 1) - se2[some].mean()), 0.0)
+        own = np.where(some, tau2 / (tau2 + se2) if tau2 > 0 else 0.0, 0.0)
+        return own * mean + (1 - own) * pooled
 
     def stop(self, state: IterationState, it: int) -> None:
         self.stopped_at = it
@@ -219,186 +371,127 @@ class AdaptiveShare(ControllerListener):
         state.stop = True
 
     def describe(self) -> dict:
-        d = {"policy": type(self).__name__, **_plain(asdict(self.params)),
-             "strategies": self.names, "share": self.share, "phase": self.phase,
-             "ema_gain": self.ema_gain, "ema_drift": self.ema_drift,
-             "cool_start": self.cool_start, "select_start": self.select_start,
+        d = {"policy": type(self).__name__, **asdict(self.params), "strategies": self.names,
+             "share": self.share, "phase": self.phase, "gain": self.gain, "noise": self.noise,
+             "se": self.se, "churn": self.churn, "select_start": self.select_start,
              "stopped_at": self.stopped_at}
+        if self.kind_share is not None:
+            innov = [self.names[k] for k in self.innov]
+            d["kind_share"] = dict(zip(innov, self.kind_share.tolist()))
+            d["kind_gain"] = dict(zip(innov, self.kind_gain.tolist()))
         return d
 
 
-@dataclass(frozen=True)
-class AgentBanditParams:
-    discount: float = 0.95
-    k: float = 3.0  # pseudo-observations of the population average
-    explore: float = 0.1  # share of the budget spent at random
-    disruption: Optional[dict] = None  # strategy name -> weight (default: mode change 3)
+def _variance_of_mean(totals) -> float:
+    """The sampling variance of a weighted mean from its ``(sum w, sum w g,
+    sum w g^2, sum w^2)``: ``var(g) sum w^2 / (sum w)^2``."""
+    w, s, q, w2 = totals
+    if w <= 0:
+        return 0.0
+    mean = s / w
+    return max(q / w - mean ** 2, 0.0) * w2 / w ** 2
 
 
-class AgentBandit(AdaptiveShare):
-    """See the module docs. ``can_change_mode``: bool per person, whether
-    mode change can do anything for them (default: everyone)."""
+class AgedPlans:
+    """Tracked plans (see the module docs): per person, a slot per plan in
+    memory, known by its stored score (``key``, set by :meth:`commit` once
+    the controller has written it), with the score it had to beat, the
+    count and sum of its later scores, its kind and age weight; and per
+    kind the totals of plans no longer in memory (their last values)."""
 
-    def __init__(self, base, params: AdaptiveShareParams = AdaptiveShareParams(),
-                 bandit: AgentBanditParams = AgentBanditParams(), can_change_mode=None):
-        super().__init__(base, params)
-        self.bandit = bandit
-        names = [self.names[k] for k in self.innov]
-        weights = bandit.disruption or {}
-        self.disruption = np.array([weights.get(n, 3.0 if _is_mode(n) else 1.0) for n in names])
-        self.mode_strategy = [j for j, n in enumerate(names) if _is_mode(n)]
-        self.can_change_mode = None if can_change_mode is None else np.asarray(can_change_mode, bool)
-        self.count: Optional[np.ndarray] = None  # (n, S) discounted counts
-        self.total: Optional[np.ndarray] = None  # (n, S) discounted sums of gains
-        self.pop_count = np.zeros(len(self.innov))
-        self.pop_sum = np.zeros(len(self.innov))
-        self.pop_sq = np.zeros(len(self.innov))
-        self.last_bid_strategy: Optional[np.ndarray] = None
+    def __init__(self, kinds: int):
+        self.kinds = kinds
+        self._reset(0, 0)
+        self.forgotten = np.zeros((4, kinds))  # weight, sum, sum of squares, sum of w^2
+        self.pending = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
 
-    def on_startup(self, controller) -> None:
-        super().on_startup(controller)
-        if self.can_change_mode is None and self.mode_strategy:
-            strategy = self.base.strategies[self.innov[self.mode_strategy[0]]][1]
-            module = next((m for m in getattr(strategy, "modules", ()) if hasattr(m, "modes")), None)
-            if module is not None:
-                self.can_change_mode = can_change_mode(
-                    controller.scenario.population, module.modes,
-                    getattr(module, "chain_based_modes", ("car",)))
+    def _reset(self, n: int, k: int) -> None:
+        self.used = np.zeros((n, k), dtype=bool)
+        self.key, self.ref, self.cnt, self.sum, self.w = (np.zeros((n, k)) for _ in range(5))
+        self.kind = np.zeros((n, k), dtype=np.int16)
+        self.open = np.zeros((n, k), dtype=bool)  # beat the best, not run again yet
 
-    def _ensure(self, n: int) -> None:
-        if self.count is None or len(self.count) != n:
-            self.count = np.zeros((n, len(self.innov)))
-            self.total = np.zeros((n, len(self.innov)))
-            if self.can_change_mode is None or len(self.can_change_mode) != n:
-                self.can_change_mode = np.ones(n, dtype=bool)
+    def start(self, n: int, k_max: int, scores: np.ndarray, a: float) -> None:
+        """A new iteration: room for ``k_max`` plans per person, every
+        weight times ``1 - a``, plans no longer in ``scores`` forgotten (a
+        resolved one's last value to the totals)."""
+        if self.used.shape[0] != n:
+            self._reset(n, 0)
+        if self.used.shape[1] < k_max:
+            pad = ((0, 0), (0, k_max - self.used.shape[1]))
+            for name in ("used", "key", "ref", "cnt", "sum", "w", "kind", "open"):
+                setattr(self, name, np.pad(getattr(self, name), pad))
+        self.w *= 1 - a
+        self.forgotten[:3] *= 1 - a
+        self.forgotten[3] *= (1 - a) ** 2
+        alive = np.zeros(self.used.shape, dtype=bool)
+        for j in range(scores.shape[1]):
+            alive |= self.key == scores[:, j:j + 1]
+        alive &= self.used
+        self.forgotten += self._totals(self.used & ~alive & ~self.open)
+        self.used &= alive
+        self.open &= alive
+        self.pending = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
 
-    def expected_gain(self) -> np.ndarray:
-        """``(n, S)``: own record shrunk towards the population mean."""
-        k = self.bandit.k
-        pop_mean = self.pop_sum / np.maximum(self.pop_count, 1e-12)
-        n = self.count + k
-        own = (self.total + k * pop_mean[None, :]) / np.maximum(n, 1e-12)
-        # no data of their own and no pooling (k = 0): the population mean
-        return np.where(n > 1e-9, own, pop_mean[None, :])
+    def holds(self, old: np.ndarray) -> np.ndarray:
+        """Per person: is the plan they ran (stored score ``old``) tracked?"""
+        return (self.used & (self.key == old[:, None])).any(axis=1)
 
-    def _allowed(self) -> np.ndarray:
-        allowed = np.ones(self.count.shape, dtype=bool)
-        for j in self.mode_strategy:
-            allowed[:, j] = self.can_change_mode
-        return allowed
+    def run_again(self, old, rerun, raw) -> None:
+        """Persons who re-ran a tracked plan (``old``: its stored score):
+        one more later score (``raw``)."""
+        hit = self.used & (self.key == old[:, None]) & rerun[:, None]
+        rows = np.flatnonzero(hit.any(axis=1))
+        ks = hit[rows].argmax(axis=1)
+        self.cnt[rows, ks] += 1
+        self.sum[rows, ks] += raw[rows]
+        self.open[rows, ks] = False
+        self._pend(rows, ks)
 
-    def innovators(self, iteration, rng, n, u, population) -> np.ndarray:
-        self._ensure(n)
-        budget = int(round(self.share * n))
-        out = np.zeros(n, dtype=bool)
-        self.last_bid_strategy = np.full(n, -1, dtype=np.int64)
-        if budget <= 0:
-            return out
-        k = self.bandit.k
-        mean = self.expected_gain()
-        pop_mean = self.pop_sum / np.maximum(self.pop_count, 1e-12)
-        pop_var = np.maximum(self.pop_sq / np.maximum(self.pop_count, 1e-12) - pop_mean ** 2, 0.0)
-        sd = np.sqrt(pop_var)[None, :] / np.sqrt(np.maximum(self.count + k, 1.0))
-        draw = mean + sd * rng.standard_normal(mean.shape)
-        bids = draw / self.disruption[None, :]
-        allowed = self._allowed()
-        bids = np.where(allowed, bids, -np.inf)
-        best = np.argmax(bids, axis=1)
-        bid = bids[np.arange(n), best]
-        n_random = int(round(self.bandit.explore * budget))
-        # exploration floor: random persons, random allowed strategies
-        random_rows = rng.choice(n, size=min(n_random, n), replace=False) if n_random else np.zeros(0, int)
-        if len(random_rows):
-            w = np.where(allowed[random_rows], self.innov_weights[None, :], 0.0)
-            c = np.cumsum(w, axis=1)
-            x = rng.random(len(random_rows)) * c[:, -1]
-            self.last_bid_strategy[random_rows] = np.minimum((c <= x[:, None]).sum(axis=1),
-                                                             len(self.innov) - 1)
-            out[random_rows] = True
-        rest = budget - len(random_rows)
-        if rest > 0:
-            candidates = np.flatnonzero(~out & np.isfinite(bid))
-            if len(candidates) > rest:
-                top = candidates[np.argpartition(-bid[candidates], rest - 1)[:rest]]
-            else:
-                top = candidates
-            out[top] = True
-            self.last_bid_strategy[top] = best[top]
-        return out
+    def add(self, rows, first, ref, kind) -> None:
+        """New tracked plans for ``rows``: their first score, the score to
+        beat and kind; weight 1."""
+        free = ~self.used[rows]
+        ok = free.any(axis=1)  # always, with a slot more than plans in memory
+        rows, first, ref, kind = rows[ok], first[ok], ref[ok], kind[ok]
+        ks = free[ok].argmax(axis=1)
+        self.used[rows, ks] = True
+        self.key[rows, ks] = np.nan  # until commit
+        self.ref[rows, ks] = ref
+        self.cnt[rows, ks] = self.sum[rows, ks] = 0.0
+        self.kind[rows, ks] = kind
+        self.w[rows, ks] = 1.0
+        self.open[rows, ks] = first > ref
+        self._pend(rows, ks)
 
-    def innovation_strategies(self, rows, v, rng) -> np.ndarray:
-        return np.array(self.innov, dtype=np.int64)[self.last_bid_strategy[rows]]
+    def _pend(self, rows, ks) -> None:
+        self.pending = (np.concatenate([self.pending[0], rows]), np.concatenate([self.pending[1], ks]))
 
-    def learn(self, sample) -> None:
-        n = len(sample.choice)
-        self._ensure(n)
-        d = self.bandit.discount
-        self.count *= d
-        self.total *= d
-        self.pop_count *= d
-        self.pop_sum *= d
-        self.pop_sq *= d
-        gain = sample.gain
-        name_to_j = {self.names[k]: j for j, k in enumerate(self.innov)}
-        for code, name in enumerate(sample.names):
-            j = name_to_j.get(name)
-            if j is None:
-                continue
-            rows = np.flatnonzero((sample.choice == code) & ~np.isnan(gain))
-            g = gain[rows]
-            self.count[rows, j] += 1
-            self.total[rows, j] += g
-            self.pop_count[j] += len(rows)
-            self.pop_sum[j] += g.sum()
-            self.pop_sq[j] += (g ** 2).sum()
+    def commit(self, stored: np.ndarray) -> None:
+        """The plans run this iteration are known by their new stored score."""
+        rows, ks = self.pending
+        if len(stored) == self.key.shape[0]:
+            self.key[rows, ks] = stored[rows]
+        self.pending = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
 
-    def strategy_shares(self) -> dict:
-        """Share of the last iteration's bids per innovative strategy."""
-        b = self.last_bid_strategy
-        if b is None or not (b >= 0).any():
-            return {}
-        chosen = b[b >= 0]
-        return {self.names[k]: float((chosen == j).mean()) for j, k in enumerate(self.innov)}
+    def values(self) -> np.ndarray:
+        """Per tracked plan, its gain: the mean of its later scores less the
+        score it had to beat, at least 0 (0 with none: it lost on its first)."""
+        with np.errstate(all="ignore"):
+            return np.where(self.cnt > 0, np.maximum(self.sum / self.cnt - self.ref, 0.0), 0.0)
 
-    def describe(self) -> dict:
-        d = super().describe()
-        d.update(_plain(asdict(self.bandit)))
-        d["pop_mean_gain"] = dict(zip([self.names[k] for k in self.innov],
-                                      (self.pop_sum / np.maximum(self.pop_count, 1e-12)).tolist()))
-        return d
+    def _totals(self, mask) -> np.ndarray:
+        g, w, kind = self.values()[mask], self.w[mask], self.kind[mask]
+        return np.stack([np.bincount(kind, x, self.kinds) for x in (w, w * g, w * g ** 2, w ** 2)])
 
-
-def can_change_mode(population, modes: Sequence[str], chain_based: Sequence[str] = ("car",)) -> np.ndarray:
-    """Per person: does their selected plan have a closed subtour whose trips
-    all use one of ``modes`` (so subtour mode choice can change something)?
-    Activity locations don't change between plans, so this holds for all."""
-    from mobslim.replanning.modules import _location, subtours
-
-    known = set(modes)
-    out = np.zeros(len(population), dtype=bool)
-    for i, plan in enumerate(population.selected_plans()):
-        acts, legs = plan.activities, plan.legs
-        if not legs:
-            continue
-        locs = [_location(a.x, a.y, a.link, a.node) for a in acts]
-        trip_modes = [leg.mode for leg in legs]
-        out[i] = any(all(trip_modes[t] in known for t in range(f, e)) for f, e in subtours(locs))
-    return out
+    def totals(self) -> np.ndarray:
+        """``(4, kinds)``: per kind, the sum of weights, of weighted gains,
+        of weighted squared gains and of squared weights, over every plan
+        not awaiting its next run (and those forgotten)."""
+        return self.forgotten + self._totals(self.used & ~self.open)
 
 
 def _pick(indices, weights, v) -> np.ndarray:
     cum = np.cumsum(weights)
     k = np.searchsorted(cum, v * cum[-1], side="right")
     return np.asarray(indices, dtype=np.int64)[np.minimum(k, len(indices) - 1)]
-
-
-def _is_mode(name: str) -> bool:
-    n = name.lower()
-    return "subtourmodechoice" in n or "changetripmode" in n
-
-
-def _plain(d: dict) -> dict:
-    out = {}
-    for k, v in d.items():
-        out[k] = _plain(v) if isinstance(v, dict) else (list(v) if isinstance(v, tuple) else v)
-    return out

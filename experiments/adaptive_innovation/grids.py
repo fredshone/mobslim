@@ -145,6 +145,10 @@ def build(spec: dict, out):
     """``run.build`` for ``_g<multimodal|modeonly>`` run ids."""
     import math
 
+    from experiments.adaptive_innovation.adaptive_runs import (
+        adaptive_policy,
+        is_adaptive,
+    )
     from mobslim.replanning.innovation import InnovationStatsListener
 
     kind, method, seed = spec["scenario"], spec["method"], spec["seed"]
@@ -153,11 +157,9 @@ def build(spec: dict, out):
     if method == "fast":
         n = spec["length"] or 100
         manager = strategies(disable_innovation_at=n - math.ceil(0.05 * n))
-    elif method.startswith("ashare") or method.startswith("aagent"):
-        from experiments.adaptive_innovation.adaptive_runs import adaptive_policy
-
+    elif is_adaptive(method):
         n = spec["length"] or 300
-        policy, manager = adaptive_policy(method, strategies(), seed, scenario=kind)
+        policy = manager = adaptive_policy(method, strategies(), max_iterations=n)
         config["policy"] = policy.describe()
     else:
         raise ValueError(f"grid runs: unknown method {method!r}")

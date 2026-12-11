@@ -44,10 +44,14 @@ class InnovationSample:
     new_score: np.ndarray  # float: this iteration's raw score
     rerun: np.ndarray  # bool: executed an already-scored plan
     drift: np.ndarray  # float: new - old for re-runners (NaN otherwise)
+    gain_override: Optional[np.ndarray] = None  # another measure of gain (see ``gain``)
 
     @property
     def gain(self) -> np.ndarray:
-        """``max(0, new - best_before)`` for innovators with a scored plan, else NaN."""
+        """``max(0, new - best_before)`` for innovators with a scored plan, else
+        NaN (or ``gain_override``, if set)."""
+        if self.gain_override is not None:
+            return self.gain_override
         g = np.maximum(0.0, self.new_score - self.best_before)
         return np.where(self.innovated & ~np.isnan(self.best_before), g, np.nan)
 
@@ -56,11 +60,25 @@ class InnovationSample:
         return np.flatnonzero((self.choice == k) & self.innovated & ~np.isnan(self.best_before))
 
 
+_LAST: list = []  # (population, raw scores, runner choice, sample) of the last call
+
+
 def measure(population, raw_scores, runner=None) -> InnovationSample:
     """Gain and drift (see the module docs). ``population``: after
     replanning, before this iteration's scores; ``runner``: the
     :class:`~mobslim.replanning.VectorRunner` that replanned (``None``, or
-    one that didn't record its choices: everyone counts as not replanned)."""
+    one that didn't record its choices: everyone counts as not replanned).
+    Called again with the same objects (a policy and a stats listener in
+    one iteration), it returns the same sample."""
+    choice = getattr(runner, "last_choice", None)
+    if _LAST and _LAST[0][0] is population and _LAST[0][1] is raw_scores and _LAST[0][2] is choice:
+        return _LAST[0][3]
+    sample = _measure(population, raw_scores, runner)
+    _LAST[:] = [(population, raw_scores, choice, sample)]
+    return sample
+
+
+def _measure(population, raw_scores, runner) -> InnovationSample:
     n = len(population)
     raw = np.asarray(raw_scores, dtype=float)
     scores = population.scores
@@ -89,6 +107,151 @@ def measure(population, raw_scores, runner=None) -> InnovationSample:
     drift = np.where(rerun, raw - old, np.nan)
     return InnovationSample(choice, tuple(names), tuple(innovative), innovated, best_before,
                             source, raw, rerun, drift)
+
+
+def innovator_weights(scenario) -> Optional[np.ndarray]:
+    """Per-person mobsim weights that keep innovators' plans off the load
+    (for :class:`~mobslim.mobsim.hermes.HermesSim`'s ``weights``).
+
+    Innovators (their selected plan is unscored, and they have a scored one)
+    weigh 0: they travel as probes. The others weigh ``n / (n - innovators)``,
+    so the load is the re-run plans scaled up to the population: if
+    innovators are drawn at random, an unbiased sample of the plans people
+    keep, on every link and in every vehicle at every time. ``None`` when
+    nobody innovates (or nobody has a scored plan yet: the first iteration)."""
+    population = scenario.population
+    n = len(population)
+    scores = population.scores
+    if not n or not scores.shape[1]:
+        return None
+    selected = scores[np.arange(n), population.selected.astype(np.int64)]
+    innovated = np.isnan(selected) & ~np.isnan(scores).all(axis=1)
+    k = int(innovated.sum())
+    if k == 0 or k == n:
+        return None
+    return np.where(innovated, 0.0, n / (n - k))
+
+
+class PlanTotals:
+    """Per-plan totals of a plan store, for :func:`best_plan_weights`: per
+    mode group (network modes, ``road``; transit modes, ``pt``) whether the
+    plan uses it, its km on it and its routed travel time on it (s, the
+    router's expected time when the leg was routed). Plans never change once
+    in the store (rows are append-only within a lineage, see
+    :mod:`mobslim.planstore`), so the totals are kept and only new rows are
+    added each iteration; a store of another lineage (compacted, or another
+    scenario), network or set of modes starts over."""
+
+    FIELDS = ("road_unit", "road_km", "road_time", "pt_unit", "pt_km", "pt_time")
+
+    def __init__(self):
+        self.key = None
+        for f in self.FIELDS:
+            setattr(self, f, np.zeros(0))
+
+    @property
+    def has_road(self) -> np.ndarray:
+        return self.road_unit > 0
+
+    def quantity(self, group: str, rule: str) -> np.ndarray:
+        """Per plan: ``rule`` ("unit", "distance" or "duration") on ``group``."""
+        return getattr(self, f"{group}_{_RULE_FIELD[rule]}")
+
+    def update(self, scenario) -> "PlanTotals":
+        store = scenario.population.plans
+        modes = scenario.modes
+        road, pt = frozenset(modes.network_modes), frozenset(modes.transit_modes)
+        key = (store.token, id(scenario.network), road, pt)
+        if key != self.key:
+            self.key = key
+            for f in self.FIELDS:
+                setattr(self, f, np.zeros(0))
+        a, b = len(self.road_km), store.n_plans
+        if b > a:
+            new = _plan_totals(store, scenario.network, road, pt, a, b)
+            for f in self.FIELDS:
+                setattr(self, f, np.concatenate([getattr(self, f), new[f]]))
+        return self
+
+
+_RULE_FIELD = {"unit": "unit", "distance": "km", "duration": "time"}
+
+
+def _plan_totals(store, network, road, pt, a: int, b: int) -> dict:
+    """Rows ``a:b`` of ``store``: :attr:`PlanTotals.FIELDS`."""
+    leg_off = store.leg_offsets[a:b + 1]
+    l0, l1 = int(leg_off[0]), int(leg_off[-1])
+    codes = np.asarray(store.leg_mode[l0:l1])
+    is_road = np.isin(codes, [i for i, m in enumerate(store.modes) if m in road])
+    is_pt = np.isin(codes, [i for i, m in enumerate(store.modes) if m in pt])
+    ro = np.asarray(store.route_offsets[l0:l1 + 1], dtype=np.int64)
+    links = np.asarray(store.route_links[ro[0]:ro[-1]], dtype=np.int64)
+    cum = np.concatenate([[0.0], np.cumsum(np.asarray(network.length, dtype=float)[links])])
+    road_km = np.where(is_road, cum[ro[1:] - ro[0]] - cum[ro[:-1] - ro[0]], 0.0)
+    time = np.nan_to_num(np.asarray(store.leg_route_time[l0:l1], dtype=float))
+    dist = np.nan_to_num(np.asarray(store.leg_route_distance[l0:l1], dtype=float))
+    plan_of_leg = np.repeat(np.arange(b - a), np.diff(leg_off))
+    n = b - a
+
+    def per_plan(values):
+        return np.bincount(plan_of_leg, weights=values, minlength=n)
+
+    return {"road_unit": (per_plan(is_road.astype(float)) > 0).astype(float),
+            "road_km": per_plan(road_km),
+            "road_time": per_plan(np.where(is_road, time, 0.0)),
+            "pt_unit": (per_plan(is_pt.astype(float)) > 0).astype(float),
+            "pt_km": per_plan(np.where(is_pt, dist, 0.0)),
+            "pt_time": per_plan(np.where(is_pt, time, 0.0))}
+
+
+_TOTALS = PlanTotals()  # the last store seen (one run at a time is the usual case)
+LOAD_RULES = tuple(_RULE_FIELD)
+
+
+def best_plan_weights(scenario, totals: Optional[PlanTotals] = None,
+                      rule: str = "unit") -> Optional[np.ndarray]:
+    """Per-person mobsim weights that load the network as if everyone ran
+    their best-scoring plan (a mobsim's ``weights``; see
+    :mod:`mobslim.mobsim.base`).
+
+    One rule for every mode group (network modes, transit modes): the
+    group's factor is the total of ``rule`` over everyone's best plans over
+    its total over the plans to simulate, where ``rule`` is "unit" (1 per
+    plan using the group: its users), "distance" (km on it) or "duration"
+    (routed travel time on it). Persons whose plan to simulate uses a
+    network mode weigh the network factor; those who use transit (and no
+    network mode) the transit factor; the others 1. So roads and vehicles
+    carry the volume the best plans would, spread as the simulated plans
+    spread it: the same as scaling road and transit vehicle capacities down
+    by those factors. ``None`` before anyone has a scored plan. For another
+    rule, pass ``functools.partial(best_plan_weights, rule=...)``. "unit" is
+    the default: on Sioux Falls (10% innovation, 1,000 iterations) it ends
+    closest to a 3,000-iteration run, "duration" next, "distance" last.
+
+    Each plan's totals are computed once (``totals``, default a module-level
+    :class:`PlanTotals`), so an iteration costs a gather over the persons."""
+    if rule not in _RULE_FIELD:
+        raise ValueError(f"unknown rule {rule!r}; one of {LOAD_RULES}")
+    population = scenario.population
+    n = len(population)
+    scores = population.scores
+    if not n or not scores.shape[1] or np.isnan(scores).all():
+        return None
+    t = (totals or _TOTALS).update(scenario)
+    rows = np.arange(n)
+    best = np.where(np.isnan(scores), -np.inf, scores).argmax(axis=1)
+    has_best = ~np.isnan(scores).all(axis=1)
+    executed = population.selected_plan_ids()
+    best_ids = np.where(has_best, population.plan_ids[rows, best], executed)
+
+    def factor(group):
+        q = t.quantity(group, rule)
+        ex = q[executed].sum()
+        return q[best_ids].sum() / ex if ex else 1.0
+
+    drives = t.road_unit[executed] > 0
+    rides = (t.pt_unit[executed] > 0) & ~drives
+    return np.where(drives, factor("road"), np.where(rides, factor("pt"), 1.0))
 
 
 def winsorized_mean(values, upper: float = 0.95) -> float:
@@ -128,6 +291,21 @@ def mode_shares(metrics: dict, modes: Sequence[str]) -> dict:
     return {m: (c / total if total else float("nan")) for m, c in counts.items()}
 
 
+def trip_stats(metrics: dict, modes: Sequence[str]) -> dict:
+    """Mean trip (= leg) duration (s) and distance (m), per mode and over
+    all ``modes`` (weighted by trips), from an iteration's metrics row."""
+    out, n_all, t_all, d_all = {}, 0, 0.0, 0.0
+    for mode in modes:
+        n = metrics.get(f"{mode}_legs", 0)
+        t, d = metrics.get(f"{mode}_travel_time", np.nan), metrics.get(f"{mode}_distance", np.nan)
+        out[f"trip_time_{mode}"], out[f"trip_dist_{mode}"] = t, d
+        if n and np.isfinite(t) and np.isfinite(d):
+            n_all, t_all, d_all = n_all + n, t_all + n * t, d_all + n * d
+    out["trip_time_mean"] = t_all / n_all if n_all else np.nan
+    out["trip_dist_mean"] = d_all / n_all if n_all else np.nan
+    return out
+
+
 class InnovationStatsListener(ControllerListener):
     """Records gain, drift, scores, mode shares and timings every iteration.
 
@@ -142,7 +320,11 @@ class InnovationStatsListener(ControllerListener):
     * ``final_state.parquet``: per link, the car volume of the last iteration
       and its mean over the last ``final_window`` iterations;
     * ``final_summary.json``: the last iteration's and the last
-      ``final_window`` iterations' mean executed score and mode shares.
+      ``final_window`` iterations' mean executed score and mode shares (and
+      the window's mean trip duration and distance).
+
+    Each metrics row also has the mean trip duration and distance, per mode
+    and over all modes (:func:`trip_stats`).
 
     ``share`` and ``phase`` columns come from ``policy`` (anything with
     ``share`` and ``phase`` attributes, e.g. an adaptive learner), else
@@ -165,6 +347,7 @@ class InnovationStatsListener(ControllerListener):
         self._volumes: deque = deque(maxlen=final_window)
         self._shares: deque = deque(maxlen=final_window)
         self._scores: deque = deque(maxlen=final_window)
+        self._trips: deque = deque(maxlen=final_window)
         self._prev_tt = None
         self._t: dict = {}
         self.controller = None
@@ -201,6 +384,22 @@ class InnovationStatsListener(ControllerListener):
         row = {"iteration": state.iteration}
         share, phase = self._share_phase(state, s)
         row["share"], row["phase"] = share, phase
+        # an adaptive policy's gain, noise (the placebos' gain), the standard
+        # error of their difference and the churn rate
+        for key, attr in (("policy_gain", "gain"), ("policy_null", "noise"), ("policy_se", "se"),
+                          ("policy_churn", "churn")):
+            v = getattr(self.policy, attr, None)
+            row[key] = float(v) if v is not None else np.nan
+        # per kind (a policy with a share per kind): its gain, the gain its
+        # share is set from (shrunk towards the pooled gain), and its share
+        kind_share = getattr(self.policy, "kind_share", None)
+        if kind_share is not None and getattr(getattr(self.policy, "params", None), "per_kind", False):
+            shrunk = self.policy.gain_shrunk()
+            for j, k in enumerate(self.policy.innov):
+                key = _short(self.policy.names[k])
+                row[f"policy_gain_{key}"] = float(self.policy.kind_gain[j])
+                row[f"policy_share_{key}"] = float(kind_share[j])
+                row[f"policy_shrunk_{key}"] = float(shrunk[j])
         if s is not None:
             gain = s.gain
             for k, name in enumerate(s.names):
@@ -240,6 +439,7 @@ class InnovationStatsListener(ControllerListener):
         shares = mode_shares(m, self.modes)
         for mode, v in shares.items():
             row[f"mode_share_{mode}"] = v
+        row.update(trip_stats(m, self.modes))
         row["sim_s"] = t.get("sim_end", np.nan) - t.get("sim_start", np.nan)
         row["replan_s"] = t.get("replanned", t["start"]) - t["start"]
         row["iteration_s"] = time.perf_counter() - t["start"]
@@ -249,6 +449,7 @@ class InnovationStatsListener(ControllerListener):
             self._volumes.append(link_volumes(state.trajectories, state.scenario.network.n_links))
         self._shares.append(shares)
         self._scores.append(row["score_exec_mean"])
+        self._trips.append({k: row[k] for k in ("trip_time_mean", "trip_dist_mean")})
         if self.flush_every and len(self.rows) % self.flush_every == 0:
             self.write_metrics()
 
@@ -319,6 +520,8 @@ class InnovationStatsListener(ControllerListener):
             "mode_share_last": dict(self._shares[-1]) if self._shares else {},
             "mode_share_mean_window": {m: float(np.mean([s[m] for s in self._shares]))
                                        for m in self.modes} if self._shares else {},
+            "trip_mean_window": {k: float(np.nanmean([t[k] for t in self._trips]))
+                                 for k in ("trip_time_mean", "trip_dist_mean")} if self._trips else {},
             "window": len(self._scores),
             "wall_s": time.perf_counter() - self.started,
         }

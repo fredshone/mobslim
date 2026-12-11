@@ -8,6 +8,8 @@ iteration so more of the population innovates each iteration.
 * **[Examples](examples.md)**: both, from Python and from a config.
 * **[Performance](performance.md)**: weaving on a congested grid, against wall-clock time.
 * **[Details](details.md)**: what to know when using weaving.
+* **[Adaptive innovation](adaptive.md)**: replanning that sets its own
+  innovation share and decides when to stop, on Sioux Falls.
 
 ```{toctree}
 :hidden:
@@ -16,4 +18,5 @@ overview
 examples
 performance
 details
+adaptive
 ```

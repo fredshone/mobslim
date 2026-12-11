@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import pytest
 
 from mobslim import NetworkBuilder, Plan, Population, Route, Scenario
@@ -54,6 +55,42 @@ def test_free_flow_travel_time():
     events = simulate(routed(Scenario(net, commuters(1, 0, 3, dep=100))))
     assert [e.time for e in events if isinstance(e, LinkEnter)] == [100, 110, 120]
     assert arrivals(events) == [130]
+
+
+def weighted(scenario, weights, **config):
+    """The events of a run with per-person ``weights``; DSim refuses them."""
+    if conftest.DEFAULT_MOBSIM == "dsim":
+        with pytest.raises(NotImplementedError, match="weights"):
+            simulate(scenario, weights=np.asarray(weights, dtype=float), **config)
+        pytest.skip("DSim takes no weights")
+    return simulate(scenario, weights=np.asarray(weights, dtype=float), **config)
+
+
+def test_weight_is_pce_and_zero_is_a_probe():
+    """Four cars at once through a 2 s headway: a weight-0 car waits its
+    turn but takes no slot; a weight-2 car takes two."""
+    net = chain_network([100], freespeed=10, capacity=1800)  # one car per 2 s
+    scenario = routed(Scenario(net, commuters(4, 0, 1)))
+    assert arrivals(weighted(scenario, [1, 1, 1, 1])) == [10, 12, 14, 16]
+    assert arrivals(weighted(scenario, [1, 0, 0, 1])) == [10, 12, 12, 12]
+    assert arrivals(weighted(scenario, [2, 1, 1, 1])) == [10, 14, 16, 18]
+
+
+def test_weight_takes_storage():
+    """A 15 m link holds two cars (7.5 m each): a weight-2 car fills it,
+    so the car behind waits for it to leave."""
+    net = chain_network([15, 1000], freespeed=1.5, capacity=3600)
+    scenario = routed(Scenario(net, commuters(2, 0, 2)))
+    light, heavy = (arrivals(weighted(scenario, w, stuck_time=1000.0)) for w in ([1, 1], [2, 1]))
+    assert light[0] == heavy[0]
+    assert heavy[1] > light[1]
+
+
+def test_weights_of_one_change_nothing():
+    net = chain_network([100, 100, 100], freespeed=10, capacity=600)
+    scenario = routed(Scenario(net, commuters(20, 0, 3)))
+    ones = weighted(scenario, np.ones(20), flow_capacity_factor=0.5, storage_capacity_factor=0.2)
+    assert ones == simulate(scenario, flow_capacity_factor=0.5, storage_capacity_factor=0.2)
 
 
 def test_flow_capacity_headway():

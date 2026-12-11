@@ -92,7 +92,7 @@ class _Trip:
         self.blocked_since = None
         self.retry_at = math.inf
         self.onboard: list = []
-        self.load = 0
+        self.load = 0.0  # the onboard passengers' weights
         self.visit = None  # route stop being served (network mode)
         self.state = 0
         self.alight_q: deque = deque()
@@ -254,7 +254,7 @@ class _TransitMixin:
             if trips:
                 for trip in trips:
                     if trip.load < trip.capacity:
-                        trip.load += 1
+                        trip.load += agent.pce
                         self._pt_board(trip, agent)
                         return
             self.pt_waiting.setdefault(k, deque()).append(agent)
@@ -281,7 +281,7 @@ class _TransitMixin:
         r = agent.ride
         self.t_alight[r] = now
         trip.onboard.remove(agent)
-        trip.load -= 1
+        trip.load -= agent.pce
         if self.on_pt_leave:
             fire(self.on_pt_leave, PersonLeavesVehicle(now, agent.index, trip.index))
         if r + 1 < agent.ride_end:  # transfer: walk to the next board stop
@@ -327,8 +327,9 @@ class _TransitMixin:
             self._pt_alight(trip, p)
         q = self.pt_waiting.get(k)
         while q and trip.load < trip.capacity:
-            trip.load += 1
-            self._pt_board(trip, q.popleft())
+            agent = q.popleft()
+            trip.load += agent.pce
+            self._pt_board(trip, agent)
         time = max(self.now, self.tt.stop_departure(trip, k))
         self._push_trip(time, trip, _TransitMixin._trip_leave_stop, _LATE)
 
@@ -485,7 +486,9 @@ class _TransitMixin:
 
     def _boarders(self, trip) -> bool:
         q = self.pt_waiting.get(trip.visit)
-        return bool(q) and trip.load - len(trip.alight_q) < trip.capacity
+        if not q:
+            return False
+        return trip.load - sum(p.pce for p in trip.alight_q) < trip.capacity
 
     def _open(self, trip) -> None:
         trip.state = _OPENING
@@ -506,7 +509,7 @@ class _TransitMixin:
     def _next_board(self, trip) -> None:
         if self._boarders(trip):
             trip.boarding = self.pt_waiting[trip.visit].popleft()
-            trip.load += 1
+            trip.load += trip.boarding.pce
             trip.board_busy = True
             trip.board_due = (self.now + trip.access, next(self.seq))
         else:

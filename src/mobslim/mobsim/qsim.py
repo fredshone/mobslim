@@ -28,7 +28,8 @@ Legs whose mode is not a network mode are teleported. With
 ``scenario.transit``, pt legs ride scheduled vehicles that run on the
 timetable or in the queue model (see :mod:`mobslim.mobsim._transit`), with
 every timing setting (see :mod:`mobslim.mobsim._transit_tables`).
-Vehicles take ``pce`` units of storage and flow (cars 1).
+Vehicles take ``pce`` units of storage and flow (cars their person's
+weight, 1 by default; see :mod:`mobslim.mobsim.base`).
 
 Data in and out are arrays. The QSim encodes the selected plans once per run
 as a :class:`~mobslim.planbatch.PlanBatch` (routes are validated there, in
@@ -68,6 +69,7 @@ from mobslim.mobsim._common import fire as _fire
 from mobslim.mobsim._common import none_if_nan as _none_if_nan
 from mobslim.mobsim._common import validate as _validate
 from mobslim.mobsim._transit import _TransitRun
+from mobslim.mobsim.base import checked_weights, person_weights
 from mobslim.planbatch import PlanBatch
 from mobslim.scenario import Scenario
 from mobslim.trajectories import Trajectories
@@ -105,8 +107,9 @@ class QSimParams:
 class QSim:
     """Queue-based mobsim. Stateless between runs; safe to reuse."""
 
-    def __init__(self, params: QSimParams = QSimParams()):
+    def __init__(self, params: QSimParams = QSimParams(), weights=None):
         self.params = params
+        self.weights = weights  # scenario -> per-person weights (see mobslim.mobsim.base)
 
     sums_traversals = True  # takes ``traversal_bins`` (see run_mobsim)
 
@@ -118,26 +121,29 @@ class QSim:
         always records link times and leaves the sums to
         :meth:`Trajectories.traversal_aggregate`, with the same result."""
         plans = scenario.population.selected_batch()
-        return self.run_batch(scenario, plans, events)
+        return self.run_batch(scenario, plans, events, person_weights(self.weights, scenario))
 
-    def run_batch(self, scenario: Scenario, plans: PlanBatch, events: EventsManager) -> Trajectories:
-        """Run already-encoded plans (``plans`` row ``i`` = person index ``i``)."""
+    def run_batch(self, scenario: Scenario, plans: PlanBatch, events: EventsManager,
+                  weights=None) -> Trajectories:
+        """Run already-encoded plans (``plans`` row ``i`` = person index ``i``),
+        with per-person ``weights`` (``None``: all 1)."""
         if plans.n_plans != len(scenario.population):
             raise ValueError("PlanBatch must have one plan per person.")
+        weights = checked_weights(weights, plans.n_plans)
         if self.params.validate_routes:
             _validate(scenario, plans)
-        return _QSimRun(scenario, plans, events, self.params).run()
+        return _QSimRun(scenario, plans, events, self.params, weights).run()
 
 
 class _Agent:
     __slots__ = ("index", "act", "last_act", "leg", "rpos", "rend",
                  "link", "blocked_since", "waiting_on", "distance", "done",
-                 "ride", "ride_end")
+                 "ride", "ride_end", "pce")
     is_trip = False
-    pce = 1.0
 
     def __init__(self, index: int, first_act: int, last_act: int):
         self.index = index
+        self.pce = 1.0  # the person's weight: PCE of a car, places in a transit vehicle
         self.act = first_act  # global index of the current (or last) activity
         self.last_act = last_act
         self.leg: Optional[int] = None  # global index of the current leg
@@ -179,7 +185,7 @@ class _QSimRun:
     """State for a single mobsim run."""
 
     def __init__(self, scenario: Scenario, plans: PlanBatch, events: EventsManager,
-                 cfg: QSimParams):
+                 cfg: QSimParams, weights=None):
         self.scenario = scenario
         self.plans = plans
         self.cfg = cfg
@@ -237,6 +243,9 @@ class _QSimRun:
 
         offsets = plans.act_offsets.tolist()
         self.agents = [_Agent(i, offsets[i], offsets[i + 1] - 1) for i in range(plans.n_plans)]
+        if weights is not None:
+            for agent, w in zip(self.agents, weights.tolist()):
+                agent.pce = w
         self.transit = None
         if scenario.transit is not None:
             self.transit = _TransitRun(self, scenario.transit, plans,

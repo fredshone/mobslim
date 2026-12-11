@@ -416,3 +416,105 @@ def test_storage_never_exceeded_without_stuck_time():
         elif isinstance(e, LinkLeave):
             occupancy[e.link] -= 1
     assert len([e for e in events if isinstance(e, PersonArrival)]) == 40
+
+
+# ------------------------------------------------------- person weights
+
+
+WEIGHTS = (0.0, 1.0, 1.5, 2.5)
+
+
+def random_weights(n, seed):
+    rng = np.random.default_rng(seed)
+    return rng.choice(WEIGHTS, size=n)
+
+
+def run_weighted(mobsim, scenario, weights):
+    log = EventLog()
+    plans = scenario.population.selected_batch()
+    tr = mobsim.run_batch(scenario, plans, EventsManager([log]), weights=weights)
+    return tr, log.events
+
+
+@pytest.mark.parametrize("backend", ["python", pytest.param("rust", marks=needs_rust)])
+def test_weights_of_one_change_nothing(backend):
+    cfg = dict(backend=backend, flow_capacity_factor=0.2, storage_capacity_factor=0.05)
+    grid = random_grid(1, integer_times=False, walkers=0.2)
+    sim = HermesSim(HermesSimParams(**cfg))
+    assert_same(run(sim, grid), run_weighted(sim, grid, np.ones(len(grid.population))))
+    corridor = random_corridor(1, "network", False)
+    assert_same_transit(run(sim, corridor),
+                        run_weighted(sim, corridor, np.ones(len(corridor.population))))
+
+
+@needs_rust
+@pytest.mark.parametrize("seed", [1, 2])
+@pytest.mark.parametrize("flow,storage", CONGESTION[1:])
+def test_rust_matches_python_with_weights(seed, flow, storage):
+    scenario = random_grid(seed, integer_times=False, walkers=0.2)
+    w = random_weights(len(scenario.population), seed)
+    cfg = dict(flow_capacity_factor=flow, storage_capacity_factor=storage, stuck_time=30.0)
+    py = run_weighted(HermesSim(HermesSimParams(backend="python", **cfg)), scenario, w)
+    rs = run_weighted(HermesSim(HermesSimParams(backend="rust", **cfg)), scenario, w)
+    assert_same(py, rs, f"seed={seed} flow={flow} storage={storage}")
+
+
+@needs_rust
+@pytest.mark.parametrize("seed", [1, 2])
+@pytest.mark.parametrize("vehicles,blocking", [("schedule", False), ("network", True)])
+def test_rust_matches_python_with_weights_and_transit(seed, vehicles, blocking):
+    scenario = random_corridor(seed, vehicles, blocking)
+    w = random_weights(len(scenario.population), seed)
+    cfg = dict(storage_capacity_factor=0.05, flow_capacity_factor=0.3)
+    py = run_weighted(HermesSim(HermesSimParams(backend="python", **cfg)), scenario, w)
+    rs = run_weighted(HermesSim(HermesSimParams(backend="rust", **cfg)), scenario, w)
+    assert_same_transit(py, rs, f"seed={seed} vehicles={vehicles} blocking={blocking}")
+
+
+@pytest.mark.parametrize("backend", ["python", pytest.param("rust", marks=needs_rust)])
+def test_weight_is_pce_and_zero_is_a_probe(backend):
+    """Four cars at once through a 2 s headway: a weight-0 car waits its turn
+    but takes no slot; a weight-2 car takes two."""
+    net = chain_network([100], freespeed=10, capacity=1800)  # one car per 2 s
+    scenario = routed(Scenario(net, commuters(4, 0, 1)))
+    sim = HermesSim(HermesSimParams(backend=backend))
+    arrivals = {}
+    for w in ([1, 1, 1, 1], [1, 0, 0, 1], [2, 1, 1, 1]):
+        tr, _ = run_weighted(sim, scenario, np.array(w, dtype=float))
+        arrivals[tuple(w)] = tr.leg_arrival.tolist()
+    assert arrivals[(1, 1, 1, 1)] == [10, 12, 14, 16]
+    assert arrivals[(1, 0, 0, 1)] == [10, 12, 12, 12]
+    assert arrivals[(2, 1, 1, 1)] == [10, 14, 16, 18]
+
+
+@pytest.mark.parametrize("backend", ["python", pytest.param("rust", marks=needs_rust)])
+def test_weights_fill_transit_vehicles(backend):
+    scenario = random_corridor(1, "network", False)
+    sim = HermesSim(HermesSimParams(backend=backend, storage_capacity_factor=0.05,
+                                    flow_capacity_factor=0.3))
+    n = len(scenario.population)
+    denied = {w: int(run_weighted(sim, scenario, np.full(n, w))[0].denied_boardings().sum())
+              for w in (0.0, 1.0, 2.0)}
+    assert denied[0.0] == 0 < denied[1.0] < denied[2.0]
+
+
+def test_weights_are_checked():
+    scenario = random_grid(1, persons=10)
+    sim = HermesSim(HermesSimParams(backend="python"))
+    plans = scenario.population.selected_batch()
+    for bad in (np.ones(9), np.full(10, -1.0), np.full(10, np.nan)):
+        with pytest.raises(ValueError, match="weights"):
+            sim.run_batch(scenario, plans, EventsManager(), weights=bad)
+
+
+def test_weights_callable_is_called_each_run():
+    scenario = random_grid(1, persons=20)
+    seen = []
+
+    def weights(s):
+        seen.append(s)
+        return None
+
+    tr, _ = run(HermesSim(HermesSimParams(backend="python"), weights=weights), scenario)
+    assert seen == [scenario]
+    assert_same((tr, _), run(HermesSim(HermesSimParams(backend="python")), scenario))

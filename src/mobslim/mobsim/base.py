@@ -27,6 +27,14 @@ The built-in mobsims all take them; the compiled ones (``HermesSim``,
 ``PSim``, ``DSim``) act on them, the Python ones always record link times
 and leave the summing to the trajectories.
 
+**Weights.** Every built-in mobsim but ``DSim`` takes ``weights``: a
+``scenario -> per-person weights or None`` callable, called each run (and
+``run_batch(..., weights=array)``). A person of weight ``w`` takes ``w`` PCE
+of the road (storage and flow) and ``w`` places in a transit vehicle;
+weight 0 travels as a probe (it queues, waits, and is let through or
+refused like anyone, but takes no capacity). ``None``: everyone weighs 1.
+See :func:`~mobslim.replanning.innovation.best_plan_weights`.
+
 That narrow contract (``Scenario`` in, arrays out) is the seam for swapping in
 alternative implementations, e.g. a compiled (Rust) queue simulation or a
 pseudo-simulation. A mobsim that only produces events can build its return
@@ -35,6 +43,8 @@ value with a :class:`~mobslim.trajectories.TrajectoryCollector`.
 
 from typing import Optional, Protocol, runtime_checkable
 
+import numpy as np
+
 from mobslim.events import EventsManager
 from mobslim.scenario import Scenario
 from mobslim.trajectories import Trajectories
@@ -42,6 +52,22 @@ from mobslim.trajectories import Trajectories
 
 class SimulationError(RuntimeError):
     """Raised when a plan cannot be executed (e.g. a network leg without a route)."""
+
+
+def checked_weights(weights, n: int) -> Optional[np.ndarray]:
+    """``weights`` as one finite, non-negative float per person (``None``
+    stays ``None``); ``ValueError`` otherwise."""
+    if weights is None:
+        return None
+    w = np.ascontiguousarray(weights, dtype=np.float64)
+    if w.shape != (n,) or not (np.isfinite(w).all() and (w >= 0).all()):
+        raise ValueError("weights must be one finite, non-negative value per person.")
+    return w
+
+
+def person_weights(weights, scenario: Scenario) -> Optional[np.ndarray]:
+    """Call a mobsim's ``weights`` (``scenario -> weights or None``) if set."""
+    return None if weights is None else weights(scenario)
 
 
 @runtime_checkable

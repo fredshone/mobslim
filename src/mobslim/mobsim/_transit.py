@@ -86,7 +86,7 @@ class _Trip:
         self.blocked_since = None
         self.waiting_on = None
         self.onboard: list = []
-        self.load = 0
+        self.load = 0.0  # the onboard passengers' weights
         self.visit = None  # route stop being served (network mode)
         self.state = 0
         self.token = 0
@@ -198,7 +198,7 @@ class _TransitRun:
             if trips:
                 for trip in trips:
                     if trip.load < trip.capacity:
-                        trip.load += 1
+                        trip.load += agent.pce
                         self._board(trip, agent)
                         return
             self.waiting.setdefault(k, deque()).append(agent)
@@ -224,7 +224,7 @@ class _TransitRun:
         r = agent.ride
         self.t_alight[r] = now
         trip.onboard.remove(agent)
-        trip.load -= 1
+        trip.load -= agent.pce
         if self.on_leave:
             _fire(self.on_leave, PersonLeavesVehicle(now, agent.index, trip.index))
         if r + 1 < agent.ride_end:
@@ -300,8 +300,9 @@ class _TransitRun:
             self._alight(trip, p)
         q = self.waiting.get(k)
         while q and trip.load < trip.capacity:
-            trip.load += 1
-            self._board(trip, q.popleft())
+            agent = q.popleft()
+            trip.load += agent.pce
+            self._board(trip, agent)
         trip.token += 1
         t = max(self.run.now, self.tables.stop_departure(trip, k))
         self.run.schedule_late(t, STOP_DEPART, (trip, trip.token))
@@ -359,7 +360,9 @@ class _TransitRun:
 
     def _boarders(self, trip) -> bool:
         q = self.waiting.get(trip.visit)
-        return bool(q) and trip.load - len(trip.alight_q) < trip.capacity
+        if not q:
+            return False
+        return trip.load - sum(p.pce for p in trip.alight_q) < trip.capacity
 
     def _open(self, trip) -> None:
         trip.state = _OPENING
@@ -391,7 +394,7 @@ class _TransitRun:
     def _next_board(self, trip) -> None:
         if self._boarders(trip):
             agent = self.waiting[trip.visit].popleft()
-            trip.load += 1
+            trip.load += agent.pce
             trip.board_busy = True
             trip.boarding = agent
             self.run.schedule(self.run.now + trip.access, BOARD_DONE, trip)

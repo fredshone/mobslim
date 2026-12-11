@@ -128,12 +128,23 @@ class DSimParams:
                      continuous=False, whole=True)
 
 
+def _no_weights(weights) -> None:
+    if weights is not None:
+        raise NotImplementedError(
+            "DSim does not support per-person weights (e.g. best_plan_weights): its "
+            "kernel (rust/mobslim-dsim) counts every car as 1 PCE and every passenger as "
+            "1 place. Use HermesSim, PSim, QSim or AgentSim for weighted runs."
+        )
+
+
 class DSim:
     """matsim-rust's parallel queue mobsim (see the module docstring).
-    Stateless between runs."""
+    Stateless between runs. Unlike the other mobsims it takes no per-person
+    ``weights`` (see :mod:`mobslim.mobsim.base`)."""
 
-    def __init__(self, params: DSimParams = DSimParams()):
+    def __init__(self, params: DSimParams = DSimParams(), weights=None):
         self.params = params
+        _no_weights(weights)
         if _rust is None:
             raise ImportError(
                 "DSim needs the mobslim_dsim extension (rust/mobslim-dsim; "
@@ -159,14 +170,16 @@ class DSim:
     def run_batch(self, scenario: Scenario, plans: PlanBatch, events: EventsManager,
                   node_part: Optional[np.ndarray] = None, *,
                   traversal_bins: Optional[tuple[float, float]] = None,
-                  link_times: bool = True) -> Trajectories:
+                  link_times: bool = True, weights=None) -> Trajectories:
         """Run already-encoded plans (``plans`` row ``i`` = person index ``i``).
 
         ``node_part`` assigns each node to a partition (default: by
         ``params.partitioner``); trajectories do not depend on it.
         ``traversal_bins``, ``link_times``: see
-        :func:`~mobslim.mobsim.base.run_mobsim`.
+        :func:`~mobslim.mobsim.base.run_mobsim`. ``weights`` must be
+        ``None``: DSim has no per-person weights.
         """
+        _no_weights(weights)
         if plans.n_plans != len(scenario.population):
             raise ValueError("PlanBatch must have one plan per person.")
         cfg = self.params

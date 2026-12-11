@@ -389,6 +389,20 @@ def test_capacity_leaves_passengers_behind(vehicles, ride_time):
     assert tr.pt_load().max() == 2
 
 
+@pytest.mark.parametrize("vehicles", ["schedule", "network"])
+def test_weights_fill_vehicles(vehicles, mobsim_kind):
+    """Capacity 2: a weight-2 passenger fills the first bus; a weight-0 one
+    is still refused by a full bus, but takes no place in the next."""
+    scenario = routed(pt_scenario(passengers(5, 0, 3), vehicles=vehicles, capacity=2))
+    weights = np.array([2.0, 0.0, 1.0, 1.0, 1.0])
+    if mobsim_kind == "dsim":
+        with pytest.raises(NotImplementedError, match="weights"):
+            make_mobsim(weights=weights)
+        return
+    tr = make_mobsim(weights=weights).run(scenario, EventsManager([]))
+    assert tr.ride_trip.tolist() == [0, 1, 1, 1, 2]
+
+
 def test_dwell_time_serial_doors():
     tr = run(routed(pt_scenario(passengers(3, 0, 3), vehicles="network", access=2.0, egress=3.0,
                                 door_open=1.0, door_close=1.0)), [log := EventLog()])

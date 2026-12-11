@@ -71,6 +71,7 @@ import numpy as np
 from mobslim.events import EventsManager
 from mobslim.mobsim import hermes
 from mobslim.mobsim._common import check_timing, validate
+from mobslim.mobsim.base import checked_weights, person_weights
 from mobslim.mobsim.hermes import (
     EV_ACT_END,
     EV_ACT_START,
@@ -167,8 +168,9 @@ class PSim:
     """Whole-second queue mobsim on several threads, with results that do
     not depend on the number of threads. Stateless between runs."""
 
-    def __init__(self, params: PSimParams = PSimParams()):
+    def __init__(self, params: PSimParams = PSimParams(), weights=None):
         self.params = params
+        self.weights = weights  # scenario -> per-person weights (see mobslim.mobsim.base)
         if params.backend == "rust" and _rust is None:
             raise ImportError(
                 "PSim backend='rust' needs the mobslim_psim extension "
@@ -196,18 +198,19 @@ class PSim:
             link_times: bool = True) -> Trajectories:
         plans = scenario.population.selected_batch()
         return self.run_batch(scenario, plans, events, traversal_bins=traversal_bins,
-                              link_times=link_times)
+                              link_times=link_times, weights=person_weights(self.weights, scenario))
 
     def run_batch(self, scenario: Scenario, plans: PlanBatch, events: EventsManager,
                   node_part: Optional[np.ndarray] = None, *,
                   traversal_bins: Optional[tuple[float, float]] = None,
-                  link_times: bool = True) -> Trajectories:
+                  link_times: bool = True, weights=None) -> Trajectories:
         """Run already-encoded plans (``plans`` row ``i`` = person index ``i``).
 
         ``node_part`` assigns each node to a partition (default: by
         ``params.partitioner``); results do not depend on it.
         ``traversal_bins``, ``link_times``: see
-        :func:`~mobslim.mobsim.base.run_mobsim`.
+        :func:`~mobslim.mobsim.base.run_mobsim`; ``weights``: per person (see
+        :mod:`mobslim.mobsim.base`), ``None``: all 1.
         """
         if plans.n_plans != len(scenario.population):
             raise ValueError("PlanBatch must have one plan per person.")
@@ -215,6 +218,9 @@ class PSim:
         if cfg.validate_routes:
             validate(scenario, plans)
         inputs, tele_distance = psim_inputs(scenario, plans, cfg, _event_mask(events))
+        w = checked_weights(weights, plans.n_plans)
+        if w is not None:
+            inputs["plan_weight"] = w
         net = scenario.network
         if self.backend == "rust":
             if node_part is None:
@@ -305,7 +311,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
                trip_link_steps, trip_capacity, trip_pce, trip_access_steps,
                trip_egress_steps, trip_parallel, door_open_steps, door_close_steps,
                trip_network, rs_network,
-               rs_node, junction_delay=0):
+               rs_node, junction_delay=0, plan_weight=None):
     """The reference kernel, on one thread. ``rust/mobslim-psim/src/lib.rs``
     implements the same rules on partitions in parallel, with identical results.
 
@@ -372,7 +378,9 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     a_rpos = [0] * n_veh
     a_rend = [0] * n_veh
     a_link = [-1] * n_veh
-    v_pce = [1.0] * n_plans + trip_pce
+    # persons' weights (PCE on the road, passengers in a transit vehicle),
+    # then the trips' PCE
+    v_pce = (ints(plan_weight) if plan_weight is not None else [1.0] * n_plans) + trip_pce
     # links, exit side (owned by the to-node)
     l_queue = [deque() for _ in range(n_links)]  # (vehicle, next link or -1, earliest exit)
     l_nft = [0.0] * n_links  # next free flow slot (unrounded)
@@ -396,7 +404,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     # they are queued at; in messages between)
     tr_next = list(trip_k0)  # next route stop to serve
     tr_onboard: list = [[] for _ in range(n_trips)]
-    tr_load = [0] * n_trips
+    tr_load = [0.0] * n_trips  # the onboard passengers' weights
     tr_visit = [-1] * n_trips  # route stop being served (network mode)
     tr_state = [0] * n_trips
     tr_token = [0] * n_trips
@@ -556,7 +564,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         if not rs_network[k]:  # vehicles on the timetable
             for d in trips:
                 if tr_load[d] < trip_capacity[d]:
-                    tr_load[d] += 1
+                    tr_load[d] += v_pce[p]
                     board(d, p)
                     return
             waiting[k].append(p)
@@ -578,7 +586,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         r = a_ride[p]
         t_alight[r] = now
         tr_onboard[d].remove(p)
-        tr_load[d] -= 1
+        tr_load[d] -= v_pce[p]
         if rec[EV_LEAVE_VEH]:
             record(EV_LEAVE_VEH, p, d)
         if r + 1 < a_ride_end[p]:
@@ -673,8 +681,9 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
             alight(d, p, node)
         q = waiting[k]
         while q and tr_load[d] < trip_capacity[d]:
-            tr_load[d] += 1
-            board(d, q.popleft())
+            p = q.popleft()
+            tr_load[d] += v_pce[p]
+            board(d, p)
         tr_token[d] += 1
         t = trip_stop_dep_step[trip_stop_offsets[d] + k - trip_k0[d]]
         task(max(now, t), 1, d, _STOP_DEPART, node, tr_token[d])
@@ -691,7 +700,9 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
 
     def boarders(d):
         q = waiting[tr_visit[d]]
-        return bool(q) and tr_load[d] - len(tr_alight_q[d]) < trip_capacity[d]
+        if not q:
+            return False
+        return tr_load[d] - sum(v_pce[p] for p in tr_alight_q[d]) < trip_capacity[d]
 
     def open_doors(d, node):
         tr_state[d] = _OPENING
@@ -722,7 +733,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     def next_board(d, node):
         if boarders(d):
             p = waiting[tr_visit[d]].popleft()
-            tr_load[d] += 1
+            tr_load[d] += v_pce[p]
             tr_board_busy[d] = True
             tr_boarding[d] = p
             task(now + trip_access_steps[d], 0, d, _BOARD_DONE, node)

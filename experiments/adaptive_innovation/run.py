@@ -4,18 +4,27 @@
     uv run python -m experiments.adaptive_innovation.run batch <group>... [--parallel N]
     uv run python -m experiments.adaptive_innovation.run list <group>...
 
-A run id names its method, length and seed: ``reference_s1``,
-``fast_L300_s2``, ``ashare_s1``, ``aagent_s1``, ``aagent-k0_s1`` (see
-:func:`parse_run_id`). Each run writes ``results/<run_id>/`` (see PLAN.md
+A run id names its method, length and seed: ``baseline_s1``,
+``fixed10_L1000_s2``, ``anneal0_L1000_s1``, ``share-ratio-churnclock_L1500_s3`` (see
+:func:`parse_run_id`). From v9 every run loads the network as the best
+plans would (:func:`~mobslim.replanning.innovation.best_plan_weights`)
+while it innovates, and unweighted for its last ``SELECT_TAIL``
+(select-only) iterations; ``_nw`` in a run id (``fixed10_L1000_nw_s1``)
+runs it unweighted throughout. Earlier runs (``results_v8``, set
+``ADAPTIVE_RESULTS`` to read them) had no weights by default; there a ``c``
+before the method meant the v9 default, a ``b`` weights to the end and a
+``w`` innovators weighted out
+(:func:`~mobslim.replanning.innovation.innovator_weights`). Each run writes ``results/<run_id>/`` (see PLAN.md
 section 7) and ``DONE`` last; ``batch`` skips runs that have ``DONE`` and
 runs the rest as separate OS processes (Windows: spawn, so no process pool),
-``--parallel`` at a time. Groups: ``reference``, ``fast``, ``ashare``,
-``aagent``, ``ablation`` and ``grid-*`` (the small grid scenarios).
+``--parallel`` at a time. Groups: see ``GROUPS`` (and ``grid-*``, the
+small grid scenarios).
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import logging
 import math
@@ -25,8 +34,11 @@ import sys
 import time
 from pathlib import Path
 
+from experiments.adaptive_innovation.adaptive_runs import is_adaptive
+from mobslim.listeners import ControllerListener
+
 HERE = Path(__file__).resolve().parent
-RESULTS = HERE / "results"
+RESULTS = Path(os.environ.get("ADAPTIVE_RESULTS") or HERE / "results")
 ROOT = HERE.parent.parent
 
 SEEDS = (1, 2, 3)
@@ -36,28 +48,84 @@ FAST_LENGTHS = (100, 200, 300, 600, 1000)
 FAST100_LENGTHS = (200, 300, 600, 1000, 2000)
 SELECT_TAIL = 100
 REFERENCE_ITERATIONS = 3000
-ADAPTIVE_MAX = 1000
-FAST_WEIGHTS = (0.7, 0.1, 0.1, 0.1)  # select, reroute, mode, time
+# the baseline: MATSim's strategies, innovation annealed linearly from their
+# share (3 x 0.01 against 0.7: 4.1%) to 0 over BASELINE_ANNEAL iterations,
+# then SELECT_TAIL select-only
+BASELINE_ANNEAL = 3000
+BASELINE_LENGTHS = (8000, 4000, 2000, 1000)  # v12: annealing lengths, the longest first
+# the baseline as MATSim would run it (no best plans' load): what every run is measured against
+BASELINE_NW_LENGTHS = (8000, 4000, 2000, 1000, 500)
+NAIVE_LENGTH = 1000
+FIXED_SHARES = (5, 10, 15)  # v9 naive methods: fixed innovation, percent
+ANNEAL0_START = 0.30  # v9: annealed linearly from 30% to 0
+FAST_WEIGHTS = (0.7, 0.1, 0.1, 0.1)  # select, reroute, mode, time: 30% innovation
+R15_WEIGHTS = (0.85, 0.05, 0.05, 0.05)  # 15% innovation
+R15_LENGTHS = (200, 300, 600, 1000, 2000)
+ANNEAL_LENGTHS = (500, 1000, 1500)  # 30% -> 4% geometric, then SELECT_TAIL select-only
 MODES = ("car", "pt", "walk")
+# adaptive methods: ids by their parts (see adaptive_runs); capped at ADAPTIVE_MAX.
+# Runs of removed options (shareclock, beststop, bestalways) are on disk only.
+ADAPTIVE_MAX = 1500
+SCOPES = ("share", "kind")
+ADAPTIVE_GROUPS = {
+    # Adaptive share and per kind (11 Dec: fixed, one clock, the z test)
+    "adopted": [f"{c}-ratio-churnclock-ztest" for c in SCOPES],
+    # ... with the mean test (the gain no more than the noise; back to the floor)
+    "meantest": [f"{c}-ratio-churnclock" for c in SCOPES],
+    # the share the part of the gain that is not noise, (G - N) / G, at least 5% or 10%
+    "excess": [f"{c}-excess{p}-churnclock" for c in SCOPES for p in (5, 10)],
+    # ... holding while the noise falls (the stop's own condition)
+    "hold": ["share-excess10-churnclock-hold", "share-excess5-churnclock-hold",
+             "kind-excess10-churnclock-hold"],
+    # a control: the share fixed at 60% (about Adaptive share's mean), the same stop
+    "control": ["share-fixed60-churnclock", "share-fixed60-churnclock-ztest"],
+    # the excess rule with the hold and the z test
+    "excess_ztest": [f"{c}-excess10-churnclock-hold-ztest" for c in SCOPES],
+}
 
 GROUPS = {
+    # v9 (PROGRESS.md): the best plans' load is the default
+    "baseline": [f"baseline_s{s}" for s in SEEDS],
+    "naive": [f"{m}_L{NAIVE_LENGTH}_s{s}" for m in [f"fixed{p}" for p in FIXED_SHARES] + ["anneal0"]
+              for s in SEEDS],
+    "naive_nw": [f"{m}_L{NAIVE_LENGTH}_nw_s{s}"
+                 for m in [f"fixed{p}" for p in FIXED_SHARES] + ["anneal0"] for s in SEEDS],
+    # v11: the load's rule (unit, distance, duration; the same for every mode)
+    "load": [f"fixed10_L{NAIVE_LENGTH}_l{r}_s{s}" for r in ("unit", "distance", "duration")
+             for s in SEEDS],
+    # v12: the baseline annealed 4% -> 0 over 1k-8k iterations (+100 select-only);
+    # baseline_s<n> is the 3,000 one (L3100)
+    "baselines": [f"baseline_L{n + SELECT_TAIL}_s{s}" for n in BASELINE_LENGTHS for s in SEEDS],
+    # the baseline as MATSim would run it (no best plans' load), longest first
+    "baselines_nw": [f"baseline_L{n + SELECT_TAIL}_nw_s{s}" for n in BASELINE_NW_LENGTHS
+                     for s in SEEDS],
+    # v8 and before (no weights by default; results_v8)
     "reference": [f"reference_s{s}" for s in SEEDS],
-    "fast": [f"fast_L{n}_s{s}" for n in FAST_LENGTHS for s in SEEDS],
-    "fast100": [f"fast100_L{n}_s{s}" for n in FAST100_LENGTHS[::-1] for s in SEEDS],
-    "ashare": [f"ashare_s{s}" for s in SEEDS],
-    "aagent": [f"aagent_s{s}" for s in SEEDS],
-    "ablation": [f"aagent-k0_s{s}" for s in SEEDS],
-    "v2": [f"{m}_s{s}" for m in ("ashare2", "aagent2", "aagent2-w1") for s in SEEDS],
     "refshort": [f"refshort_L{n}_s{s}" for n in (2000, 1500, 1000, 500) for s in SEEDS],
+    "r15": [f"r15_L{n}_s{s}" for n in R15_LENGTHS[::-1] for s in SEEDS],
+    "fast100": [f"fast100_L{n}_s{s}" for n in FAST100_LENGTHS[::-1] for s in SEEDS],
+    "anneal": [f"anneal_L{n}_s{s}" for n in ANNEAL_LENGTHS[::-1] for s in SEEDS],
 }
+GROUPS.update({g: [f"{m}_L{ADAPTIVE_MAX}_s{s}" for m in methods for s in SEEDS]
+               for g, methods in ADAPTIVE_GROUPS.items()})
+KNOWN_METHODS = {"baseline", "reference", "refshort", "fast", "fast100", "r15", "anneal"}
+GROUPS["fixed"] = [r for g in ("reference", "refshort", "r15", "fast100", "anneal") for r in GROUPS[g]]
 
 
 def parse_run_id(run_id: str) -> dict:
-    """``method[-variant][_L<length>][_g<grid>]_s<seed>`` -> its parts."""
+    """``method[_L<length>][_g<grid>][_nw][_l<rule>]_s<seed>`` -> its parts
+    (``_l<rule>``: the load's rule, see ``best_plan_weights``; default its
+    default, "unit" from v11; v9 runs, in results_v9, used road km and
+    transit legs)."""
     parts = run_id.split("_")
-    out = {"run_id": run_id, "method": parts[0], "length": None, "seed": None, "scenario": "siouxfalls"}
+    out = {"run_id": run_id, "method": parts[0], "length": None, "seed": None, "scenario": "siouxfalls",
+           "weights": True, "load": None}
     for p in parts[1:]:
-        if p.startswith("L"):
+        if p == "nw":
+            out["weights"] = False
+        elif p.startswith("l") and p[1:] in ("unit", "distance", "duration"):
+            out["load"] = p[1:]
+        elif p.startswith("L"):
             out["length"] = int(p[1:])
         elif p.startswith("s") and p[1:].isdigit():
             out["seed"] = int(p[1:])
@@ -110,9 +178,19 @@ def strategies_with_weights(base, weights, disable_innovation_at=None):
 def build(spec: dict, out: Path):
     """``(controller, policy, config dict)`` for one run."""
     from mobslim import Controller, ControllerParams, HermesSim, HermesSimParams
-    from mobslim.replanning.innovation import InnovationStatsListener
+    from mobslim.replanning.innovation import (
+        InnovationStatsListener,
+        best_plan_weights,
+        innovator_weights,
+    )
 
     method, seed = spec["method"], spec["seed"]
+    # mobsim weights: the best plans' load while innovating ("c", the v9
+    # default), none ("_nw"), or (v8 prefixes) innovators weighted out ("w")
+    # or the best plans' load to the end ("b")
+    weighted = "c" if spec["weights"] else None
+    if method[0] in "wbc" and method[1:] in KNOWN_METHODS:
+        weighted, method = method[0], method[1:]
     if spec["scenario"] != "siouxfalls":
         from experiments.adaptive_innovation import grids
 
@@ -121,7 +199,31 @@ def build(spec: dict, out: Path):
     base = published_strategies(cfg)
     policy = None
     config = {"scenario": "siouxfalls", "mobsim": "HermesSim (defaults: stuck 10 s, no end time)"}
-    if method in ("reference", "refshort"):
+    if method.startswith("fixed"):
+        iterations = spec["length"] or NAIVE_LENGTH
+        share = int(method[5:]) / 100
+        weights = (1 - share, share / 3, share / 3, share / 3)
+        manager = strategies_with_weights(base, weights, iterations - SELECT_TAIL)
+        config["weights"] = list(weights)
+    elif method == "anneal0":
+        from experiments.adaptive_innovation.adaptive_runs import AnnealedShare
+
+        iterations = spec["length"] or NAIVE_LENGTH
+        policy = manager = AnnealedShare(strategies_with_weights(base, FAST_WEIGHTS, None),
+                                         start=ANNEAL0_START, end=0.0,
+                                         innovate_until=iterations - SELECT_TAIL, linear=True)
+        config["policy"] = policy.describe()
+    elif method == "baseline":
+        from experiments.adaptive_innovation.adaptive_runs import AnnealedShare
+
+        iterations = spec["length"] or BASELINE_ANNEAL + SELECT_TAIL
+        innov = sum(w for w, s in base.strategies if s.is_innovative)
+        start = innov / sum(w for w, _ in base.strategies)
+        policy = manager = AnnealedShare(strategies_with_weights(base, [w for w, _ in base.strategies]),
+                                         start=start, end=0.0,
+                                         innovate_until=iterations - SELECT_TAIL, linear=True)
+        config["policy"] = policy.describe()
+    elif method in ("reference", "refshort"):
         iterations = spec["length"] or REFERENCE_ITERATIONS
         manager = base if iterations == REFERENCE_ITERATIONS else strategies_with_weights(
             base, [w for w, _ in base.strategies], iterations - SELECT_TAIL)
@@ -131,24 +233,64 @@ def build(spec: dict, out: Path):
         disable = iterations - (SELECT_TAIL if method == "fast100" else math.ceil(0.05 * iterations))
         manager = strategies_with_weights(base, FAST_WEIGHTS, disable)
         config["weights"] = list(FAST_WEIGHTS)
-    elif method.split("-")[0].rstrip("2") in ("ashare", "aagent"):
-        from experiments.adaptive_innovation.adaptive_runs import adaptive_policy
+    elif method == "r15":
+        iterations = spec["length"]
+        manager = strategies_with_weights(base, R15_WEIGHTS, iterations - SELECT_TAIL)
+        config["weights"] = list(R15_WEIGHTS)
+    elif method == "anneal":
+        from experiments.adaptive_innovation.adaptive_runs import AnnealedShare
+
+        iterations = spec["length"]
+        policy = manager = AnnealedShare(strategies_with_weights(base, FAST_WEIGHTS, None),
+                                         start=0.30, end=0.04, innovate_until=iterations - SELECT_TAIL)
+        config["policy"] = policy.describe()
+    elif is_adaptive(method):
+        from experiments.adaptive_innovation.adaptive_runs import (
+            adaptive_policy,
+        )
 
         iterations = spec["length"] or ADAPTIVE_MAX
-        manager_base = strategies_with_weights(base, FAST_WEIGHTS, None)
-        policy, manager = adaptive_policy(method, manager_base, seed)
+        policy = manager = adaptive_policy(method, strategies_with_weights(base, FAST_WEIGHTS, None),
+                                           max_iterations=iterations)
         config["policy"] = policy.describe()
     else:
         raise ValueError(f"unknown method {method!r}")
-    config.update({"method": method, "iterations_max": iterations, "seed": seed,
+    config.update({"method": spec["method"], "mobsim_weights": weighted,
+                   "iterations_max": iterations, "seed": seed,
                    "disable_innovation_at": getattr(manager, "disable_innovation_at", None),
                    "max_plans": base.max_plans})
     stats = InnovationStatsListener(out, MODES, policy=policy)
     listeners = [stats] + ([policy] if policy is not None else [])
+    weights = {"w": innovator_weights, "b": best_plan_weights, "c": best_plan_weights}.get(weighted)
+    if weights is best_plan_weights and spec.get("load"):
+        weights = functools.partial(best_plan_weights, rule=spec["load"])
+        config["load_rule"] = spec["load"]
+    if weighted == "c":
+        weights = UntilIteration(weights, iterations - SELECT_TAIL, policy)
+        listeners.append(weights)
     controller = Controller.from_matsim_config(
-        cfg, mobsim=HermesSim(HermesSimParams()), strategies=manager,
+        cfg, mobsim=HermesSim(HermesSimParams(), weights=weights),
+        strategies=manager,
         params=ControllerParams(iterations=iterations, seed=seed), listeners=listeners)
     return controller, policy, config
+
+
+class UntilIteration(ControllerListener):
+    """Mobsim weights (a ``scenario -> weights`` callable) up to iteration
+    ``end`` (excluded), or until ``policy`` (an adaptive policy) stops
+    innovating, then none; a listener, to know the iteration. (Before v11
+    the policy was not followed: runs that stopped themselves kept the load
+    in their select-only end.)"""
+
+    def __init__(self, weights, end: int, policy=None):
+        self.weights, self.end, self.policy, self.on = weights, end, policy, True
+
+    def __call__(self, scenario):
+        return self.weights(scenario) if self.on else None
+
+    def on_iteration_start(self, state) -> None:
+        phase = getattr(self.policy, "phase", "innovate")
+        self.on = state.iteration < self.end and phase not in ("select", "done")
 
 
 def git_commit() -> str:
