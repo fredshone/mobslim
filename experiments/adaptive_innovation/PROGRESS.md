@@ -1571,3 +1571,28 @@ Per kind the two tests tie on quality; z stops ~9 iterations sooner.
 Open Berlin restarted with one seed per method (Fred, 12 Dec) after the
 first attempt ran out of memory alongside Sioux Falls; memory is logged
 per run (scratchpad memory.log.peaks) to size the 10% runs.
+
+### Open Berlin 1%, one seed (12 Dec, done; 8 runs, 3 h, ~4-4.5 GB each)
+
+**Not usable as results: bike is ~3x too fast.** Bike is a network mode
+that QSim does not simulate (qsim.mainMode car,truck,freight), so it is
+teleported along its route in the route's travel time, which mobslim
+routes at the links' free speed: the bike vehicle type's
+maximumVelocity (2.98 m/s) is not applied to the mode's own type (the
+person-type warning does not cover it; modes.py: "Network modes are not
+capped yet"). Bike trips run at ~35 km/h and bike share goes 16% -> 73%
+under every method (baseline 1,000: car 9%, pt 2%). Needs a per-mode
+speed cap in routing (MATSim: min(link freespeed, vehicle maxVelocity)).
+
+Stop rule on Berlin, as run (with the bug):
+* the placebo noise is ~1e-5 (re-runs barely change score: little
+  congestion at 1%, and most legs end up teleported), so
+* mean test (G <= N) never stops: both mean-test runs innovated to the
+  1,400 cap (score 124.6 vs baseline_L1100 123.4);
+* z test (G - N <= 1.645 se) stopped at iteration 25 (score 110.7): the
+  gains are heavy-tailed (mode changes), se 0.06 against G 0.09.
+Neither test has a usable floor when the noise is ~0; whether that
+holds once bike is fixed (more car, more congestion) is to be seen.
+
+Berlin 10% not started: same bug; and at ~4 GB per 1% run its runs
+may need ~30 GB each (to measure on one run).
