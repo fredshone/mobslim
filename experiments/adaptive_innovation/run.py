@@ -78,6 +78,9 @@ ADAPTIVE_GROUPS = {
     # ... with the mean test (the gain no more than the noise; back to the
     # floor): the policy's defaults (one clock, the share at most 1/2)
     "adopted": [f"{c}-ratio-churnclock-cap50" for c in SCOPES],
+    # the share up to 90%, with tracked plans remembered for at least the
+    # wait to be run again, and without (12 Dec)
+    "highcap": ["kind-ratio-churnclock-rerunmemory-cap90", "kind-ratio-churnclock-cap90"],
     # controls: the share fixed at 50% (the cap) and 60%, the same stops
     "control": ["share-fixed50-churnclock-ztest", "share-fixed60-churnclock-ztest"],
     # the share (G - M) / G, at least 10%, holding while the noise falls
@@ -117,7 +120,7 @@ KNOWN_METHODS = {"baseline", "reference", "refshort", "fast", "fast100", "r15", 
 GROUPS["fixed"] = [r for g in ("reference", "refshort", "r15", "fast100", "anneal") for r in GROUPS[g]]
 # the grid: Sioux Falls's design (everyone loading the network: the
 # baseline and naive methods as MATSim would run them); <group>_grid
-GRID_GROUPS = ("baselines_nw", "naive_nw", "adopted", "ztest", "control")
+GRID_GROUPS = ("baselines_nw", "naive_nw", "adopted", "ztest", "control", "highcap")
 GROUPS.update({f"{g}_grid": [f"{r}_grid" for r in GROUPS[g]] for g in GRID_GROUPS})
 # Open Berlin 1%: the baseline (31% annealed linearly to 0, as Sioux Falls's)
 # over 250 to 1,000 iterations, 10% fixed and 30% -> 0 over Open Berlin's
@@ -128,6 +131,7 @@ GROUPS["berlin1pct"] = (
     [f"baseline_L{n + SELECT_TAIL}_nw_s{s}_berlin1pct" for n in (1000, 500, 250) for s in SEEDS]
     + [f"{m}_L{ADAPTIVE_MAX}_s{s}_berlin1pct" for m in BERLIN_ADAPTIVE for s in SEEDS]
     + [f"{m}_L500_nw_s{s}_berlin1pct" for m in ("fixed10", "anneal0") for s in SEEDS])
+GROUPS["highcap_berlin1pct"] = [f"{m}_L{ADAPTIVE_MAX}_s1_berlin1pct" for m in ADAPTIVE_GROUPS["highcap"]]
 # Open Berlin 10%: the baseline over 500 iterations and adaptive per kind, one seed
 GROUPS["berlin10pct"] = [f"baseline_L{500 + SELECT_TAIL}_nw_s1_berlin10pct",
                          f"kind-ratio-churnclock-ztest-cap50_L{ADAPTIVE_MAX}_s1_berlin10pct",

@@ -15,7 +15,9 @@ then the share rule and the clock, then options (see
   select-only ends once the noise is no longer significantly above its
   floor; the policy's default from 11 to 12 Dec, until it stopped Open
   Berlin at once; runs without ``ztest`` in their id ran the mean test,
-  ``M = N``, the default again). Likewise ``cap50`` is the
+  ``M = N``, the default again), ``rerunmemory`` (tracked plans
+  remembered for at least the wait to be run again: for shares above
+  1/2). Likewise ``cap50`` is the
   policy's default; ids without a cap are uncapped.
 
 ``share-ratio-churnclock-cap50`` is Adaptive share as on the docs
@@ -68,6 +70,8 @@ def adaptive_params(method: str, max_iterations: int) -> AdaptiveShareParams:
             kw["hold_while_noise_falls"] = True
         elif t == "ztest":
             kw["stop_test"] = "z"
+        elif t == "rerunmemory":
+            kw["memory"] = "rerun"
         elif t in REMOVED:
             raise ValueError(f"{method!r}: {t!r} was removed (its runs are on disk only)")
         else:

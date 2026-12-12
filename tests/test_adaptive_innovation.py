@@ -588,3 +588,15 @@ def test_the_share_is_capped_at_one_half_by_default():
         assert p.share == pytest.approx(0.5)
         if per_kind:
             assert p.kind_share.sum() == pytest.approx(0.5)
+
+
+def test_rerun_memory_keeps_plans_for_the_wait_to_run_again():
+    from experiments.adaptive_innovation.adaptive_runs import adaptive_params
+
+    with pytest.raises(ValueError):
+        policy(memory="nonsense")
+    for churn, by_churn, by_rerun in ((0.2, 0.2, 0.2), (0.5, 0.5, 0.5), (0.9, 0.9, 0.1)):
+        p, q = policy(), policy(memory="rerun")
+        p.churn = q.churn = churn
+        assert p.age_rate() == pytest.approx(by_churn) and q.age_rate() == pytest.approx(by_rerun)
+    assert adaptive_params("kind-ratio-churnclock-rerunmemory-cap90", 1500).memory == "rerun"

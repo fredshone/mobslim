@@ -26,6 +26,10 @@ as a listener. Every iteration it measures
 Both means weigh each tracked plan by its age: 1 when made, times
 ``1 - churn`` every iteration, so each pools about the last plan change per
 person, at any rate. Placebos are drawn at the churn rate too.
+``memory="rerun"``: times ``1 - min(churn, 1 - churn)``, so a plan is
+remembered for at least the ``1 / (1 - churn)`` iterations a new plan waits
+to be run again (the same at a churn rate up to 1/2; above it, longer than
+``1 / churn``), for shares above 1/2.
 
 **The share** (``share_rule``) innovating next iteration, once both ``G``
 and ``N`` are above 0 (until then it holds at ``start``):
@@ -93,6 +97,7 @@ from mobslim.replanning.strategy import StrategyManager
 
 SHARE_RULES = ("ratio", "excess", "fixed")
 STOP_TESTS = ("mean", "z")
+MEMORIES = ("churn", "rerun")
 
 
 class InnovationShare(ControllerListener):
@@ -154,6 +159,7 @@ class AdaptiveShareParams:
     share_max: float = 0.5  # the share is at most this (see the module docs)
     stop_test: str = "mean"  # the margin: N ("mean") or N + z se ("z")
     hold_while_noise_falls: bool = False  # the share holds while the noise falls
+    memory: str = "churn"  # tracked plans age at the churn rate, or ("rerun") at most 1 - churn
     z: float = 1.645  # "z": one-sided 5%
     max_iterations: int = 1500  # hard cap
     select_reserve: int = 100  # innovation stops at the latest this many before the cap
@@ -167,7 +173,8 @@ class AdaptiveShare(InnovationShare):
         super().__init__(base)
         p = self.params = params
         for name, value, allowed in (("share_rule", p.share_rule, SHARE_RULES),
-                                     ("stop_test", p.stop_test, STOP_TESTS)):
+                                     ("stop_test", p.stop_test, STOP_TESTS),
+                                     ("memory", p.memory, MEMORIES)):
             if value not in allowed:
                 raise ValueError(f"unknown {name} {value!r}; one of {allowed}")
         if not 0 < p.start < 1:  # at 0 no new plans, at 1 no re-runs (no placebos)
@@ -233,7 +240,7 @@ class AdaptiveShare(InnovationShare):
         a = self.churn
         k_max = max(scores.shape[1], self.max_plans or 1) + 1
         for table in (self.aged, self.placebo):
-            table.start(n, k_max, scores, a)
+            table.start(n, k_max, scores, self.age_rate())
             table.run_again(old, s.rerun, s.new_score)
         rows, kind = self._new_plans(s)
         self.aged.add(rows, s.new_score[rows], s.best_before[rows], kind[rows])
@@ -266,6 +273,12 @@ class AdaptiveShare(InnovationShare):
                              dtype=np.int16)
         kind = code_kind[np.where(s.choice >= 0, s.choice, len(s.names))]
         return np.flatnonzero(s.innovated & ~np.isnan(s.best_before) & (kind >= 0)), kind
+
+    def age_rate(self) -> float:
+        """How much a tracked plan's weight falls this iteration: the churn
+        rate, or with ``memory="rerun"`` at most ``1 - churn``."""
+        a = self.churn
+        return min(a, 1.0 - a) if self.params.memory == "rerun" else a
 
     # ------------------------------------------------------------ deciding
     def margin(self) -> float:
