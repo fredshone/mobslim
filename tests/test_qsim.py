@@ -143,6 +143,27 @@ def test_network_modes_not_simulated_are_teleported_along_their_routes():
     assert tele.distance == pytest.approx(route.distance)
 
 
+def test_a_modes_maximum_speed_caps_its_routes():
+    """MATSim's vehicle type maximumVelocity: a mode's legs are routed at
+    min(link free speed, its maximum speed), so a mode the mobsim does not
+    simulate (Open Berlin's bike) is teleported at that speed, not the
+    links' free speed; other modes are untouched."""
+    net = _two_mode_chain(("car", "bike"))
+    pop = Population.from_plans({
+        m: Plan.builder().act("h", 0, end_time=100.0).leg(m).act("w", 3).build() for m in ("car", "bike")})
+    scenario = routed(Scenario(net, pop, simulated_modes={"car"}, mode_max_speeds={"bike": 2.5}))
+    legs = {m: scenario.population.by_id(m).selected_plan.legs[0].route for m in ("car", "bike")}
+    assert legs["bike"].travel_time == pytest.approx(120.0)  # 300 m at 2.5 m/s, arrival link too
+    assert legs["car"].travel_time == pytest.approx(30.0)
+    assert scenario.modes.free_link_times("bike") == pytest.approx([40.0] * 3)
+    events = simulate(scenario)
+    bike = scenario.population.ids.index("bike")
+    (arrival,) = [e.time for e in events if isinstance(e, PersonArrival) and e.person == bike]
+    assert arrival == pytest.approx(220.0)
+    with pytest.raises(ValueError, match="positive"):
+        Scenario(net, pop, mode_max_speeds={"bike": 0.0}).modes
+
+
 def test_fractional_flow_capacity_is_not_rounded():
     net = chain_network([100], freespeed=10, capacity=2000)  # 1.8 s headway
     n = 51

@@ -183,5 +183,10 @@ class ReplanningContext:
                 self._routers[key] = self.transit_router_factory(self.network, self.modes.transit)
             return self._routers[key]
         if mode not in self._routers:
-            self._routers[mode] = self.router_factory(self.network, mode, self.travel_time)
+            travel_time = self.travel_time
+            if mode in self.modes.max_speeds:  # no faster than the mode's vehicles
+                from mobslim.routing.traveltime import at_least
+
+                travel_time = at_least(travel_time, self.modes.free_link_times(mode), self.network)
+            self._routers[mode] = self.router_factory(self.network, mode, travel_time)
         return self._routers[mode]

@@ -26,7 +26,14 @@ Every mode is of one *kind* (:meth:`Modes.kind`), in this order of precedence:
 Per-person speeds: ``person_max_speeds`` maps a mode to one maximum speed
 [m/s] per person index (``NaN``: the mode's own). For a teleported mode
 the person's maximum speed *is* their teleport speed. (Network modes are
-not capped yet.)
+not capped per person yet.)
+
+Mode speeds: ``max_speeds`` maps a network mode to its vehicles' maximum
+speed [m/s] (MATSim's vehicle type ``maximumVelocity``). Its legs are
+routed at ``min(link free speed, max speed)`` at most
+(:meth:`Modes.free_link_times`), so a network mode that is not simulated
+(MATSim's bike, say) is teleported along its route at that speed. The
+mobsims do not cap simulated modes' vehicles.
 """
 
 from dataclasses import dataclass, field, replace
@@ -54,12 +61,18 @@ class Modes:
     # passenger car equivalents of a simulated mode's vehicles (default 1): the
     # storage and flow they take (MATSim's vehicle types per mode)
     pce: Mapping[str, float] = field(default_factory=dict)
+    # network mode -> its vehicles' maximum speed [m/s] (default: none)
+    max_speeds: Mapping[str, float] = field(default_factory=dict)
 
     def __post_init__(self):
         object.__setattr__(self, "teleported", dict(self.teleported))
         if self.simulated is not None:
             object.__setattr__(self, "simulated", frozenset(self.simulated))
         object.__setattr__(self, "pce", {m: float(v) for m, v in dict(self.pce).items()})
+        object.__setattr__(self, "max_speeds", {m: float(v) for m, v in dict(self.max_speeds).items()})
+        bad = {m: v for m, v in self.max_speeds.items() if not v > 0}
+        if bad:
+            raise ValueError(f"Mode maximum speeds must be positive: {bad}")
         speeds = {}
         for mode, col in dict(self.person_max_speeds).items():
             col = np.asarray(col, dtype=float)
@@ -78,6 +91,21 @@ class Modes:
                 if v == v and v != params.speed:
                     return replace(params, speed=v)
         return params
+
+    def free_link_times(self, mode: str) -> np.ndarray:
+        """Each link's free-flow travel time [s] for ``mode``: ``length /
+        min(free speed, the mode's maximum speed)`` (the network's free-speed
+        times if the mode has none). Read-only, cached per mode."""
+        cache = self.__dict__.setdefault("_free_link_times", {})
+        times = cache.get(mode)
+        if times is None:
+            times = self.network.free_speed_travel_times()
+            v = self.max_speeds.get(mode)
+            if v is not None:
+                times = np.maximum(times, np.asarray(self.network.length, dtype=float) / v)
+                times.flags.writeable = False
+            cache[mode] = times
+        return times
 
     def speed_groups(self):
         """``(codes, representatives)``: persons with the same speeds in every

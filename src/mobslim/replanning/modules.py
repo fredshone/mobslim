@@ -204,6 +204,7 @@ def route_plans(plans: Sequence[Plan], ctx: ReplanningContext,
                     [int(v) for v in d_nodes], [a.link for a in dests],
                     [s[3] for s in states],
                     _factors(router, [s[5] for s in states], ctx.iteration),
+                    modes.free_link_times(mode),
                 )
             for s, route in zip(states, routes):
                 elements, i = s[1], s[2]
@@ -808,7 +809,7 @@ def route_batch(batch: PlanBatch, ctx: ReplanningContext, persons=None,
                            else router_factors(router, factor_persons[p[ks]], ctx.iteration))
                 arrays = route_many_to_links_arrays(
                     router, net, mode, o_nodes, batch.act_link[o],
-                    d_nodes, batch.act_link[dst], t[ks], factors)
+                    d_nodes, batch.act_link[dst], t[ks], factors, modes.free_link_times(mode))
                 if arrays is not None:
                     net_routes.append((legs[ks], *arrays))
                     t[ks] = t[ks] + arrays[2]
@@ -832,7 +833,8 @@ def route_batch(batch: PlanBatch, ctx: ReplanningContext, persons=None,
                     np.asarray(d_nodes).tolist(), [None if v < 0 else v for v in links[dst].tolist()],
                     t[ks].tolist(),
                     None if factor_persons is None
-                    else router_factors(router, factor_persons[p[ks]], ctx.iteration))
+                    else router_factors(router, factor_persons[p[ks]], ctx.iteration),
+                    modes.free_link_times(mode))
             for k, route in zip(ks.tolist(), routes):
                 new[int(legs[k])] = route
                 t[k] = t[k] + route.travel_time

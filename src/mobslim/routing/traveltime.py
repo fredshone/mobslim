@@ -176,6 +176,34 @@ class FreeSpeedTravelTime:
         return self._tt
 
 
+class AtLeast:
+    """A travel time no faster than ``min_times`` (per link): ``max(travel
+    time, min_times)``, for a travel time that is not a table."""
+
+    def __init__(self, travel_time, min_times: np.ndarray):
+        self.travel_time, self.min_times = travel_time, np.asarray(min_times, dtype=float)
+        self.is_static = getattr(travel_time, "is_static", False)
+
+    def link_travel_time(self, link: int, time: float) -> float:
+        return max(self.travel_time.link_travel_time(link, time), float(self.min_times[link]))
+
+    def link_travel_times(self, time: float) -> tuple[float, ...]:
+        return tuple(np.maximum(np.asarray(self.travel_time.link_travel_times(time), dtype=float),
+                                self.min_times).tolist())
+
+
+def at_least(travel_time, min_times: np.ndarray, network: Network):
+    """``travel_time`` with each link no faster than ``min_times`` (e.g. a
+    mode's maximum speed: :meth:`~mobslim.modes.Modes.free_link_times`).
+    Tables (and free speed) stay tables, so the compiled router takes them."""
+    if isinstance(travel_time, FreeSpeedTravelTime):
+        travel_time = TravelTimeTable(network.free_speed_travel_times()[:, None], DEFAULT_BIN_SIZE)
+    if isinstance(travel_time, TravelTimeTable):
+        times = np.maximum(travel_time.times, np.asarray(min_times, dtype=travel_time.times.dtype)[:, None])
+        return TravelTimeTable(times, travel_time.bin_size)
+    return AtLeast(travel_time, min_times)
+
+
 @dataclass(frozen=True, eq=False)
 class TravelTimeTable:
     """Immutable ``(n_links, n_bins)`` table of link travel times (seconds).

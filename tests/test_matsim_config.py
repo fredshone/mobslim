@@ -107,6 +107,30 @@ def test_main_modes_and_vehicle_types(tmp_path):
     assert plain.simulated_modes == {"car"} and plain.mode_pce == {}  # MATSim's defaults
 
 
+def test_modes_maximum_speeds(tmp_path):
+    """A mode's vehicle type maximumVelocity: its legs are routed no faster
+    (Scenario.mode_max_speeds); for a simulated mode the mobsim does not cap
+    it, which is reported."""
+    from mobslim.config.matsim import mode_max_speeds
+
+    vehicles = tmp_path / "vehicleTypes.xml"
+    vehicles.write_text(
+        '<vehicleDefinitions xmlns="http://www.matsim.org/files/dtd">'
+        '<vehicleType id="car"><maximumVelocity meterPerSecond="20.0"/></vehicleType>'
+        '<vehicleType id="bike"><maximumVelocity meterPerSecond="2.98"/></vehicleType>'
+        '</vehicleDefinitions>')
+    cfg = MatsimConfig.load(EQUIL)
+    cfg.set("qsim", "vehiclesSource", "modeVehicleTypesFromVehiclesData")
+    cfg.set("vehicles", "vehiclesFile", str(vehicles))
+    speeds, unsupported = mode_max_speeds(cfg)
+    assert speeds == {"car": 20.0, "bike": 2.98}
+    assert unsupported == ["vehicleTypes: maximum velocity of mode car's vehicle type in the mobsim"
+                           " (routed at it, not simulated on links)"]
+    sc = Controller.from_matsim_config(cfg).scenario
+    assert sc.mode_max_speeds == {"car": 20.0}  # equil's links are car only
+    assert Controller.from_matsim_config(EQUIL, strict=True).scenario.mode_max_speeds == {}
+
+
 def test_persons_own_vehicle_types(tmp_path):
     """A ``vehicleTypes`` person attribute (Open Berlin's commercial traffic):
     the person drives that type, of its PCE, in the mobsim too; its maximum

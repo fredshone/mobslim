@@ -569,6 +569,26 @@ def mode_pce(cfg: MatsimConfig) -> tuple[dict, list[str]]:
     return {m: types[m].get("pce", 1.0) for m in simulated_modes(cfg) if m in types}, []
 
 
+def mode_max_speeds(cfg: MatsimConfig) -> tuple[dict, list[str]]:
+    """``(mode -> maximum speed [m/s], unsupported)``: the ``maximumVelocity``
+    of each mode's vehicle type (``qsim.vehiclesSource=modeVehicleTypesFromVehiclesData``,
+    as :func:`mode_pce`). Legs are routed no faster (MATSim's router and QSim
+    take ``min(link free speed, maximum velocity)``), so a network mode that
+    is not simulated (Open Berlin's bike) travels at it; the mobsims do not
+    cap simulated modes (reported as unsupported)."""
+    path = cfg.get("vehicles", "vehiclesFile")
+    if (cfg.get("qsim", "vehiclesSource", "defaultVehicle") != "modeVehicleTypesFromVehiclesData"
+            or path in (None, "", "null")):
+        return {}, []
+    from mobslim.formats.matsim_transit import read_vehicle_types_xml
+
+    types = read_vehicle_types_xml(cfg.input_path("vehicles", "vehiclesFile"))
+    speeds = {m: float(t["max_speed"]) for m, t in types.items() if t.get("max_speed") is not None}
+    simulated = simulated_modes(cfg)
+    return speeds, [f"vehicleTypes: maximum velocity of mode {m}'s vehicle type in the mobsim"
+                    f" (routed at it, not simulated on links)" for m in sorted(speeds) if m in simulated]
+
+
 def person_vehicle_pce(cfg: MatsimConfig, population) -> tuple[dict, list[str]]:
     """``(mode -> PCE per person index (NaN: the mode's), unsupported)``: the
     vehicle types persons name for themselves in a ``vehicleTypes`` attribute
@@ -685,9 +705,12 @@ def read_scenario(cfg: MatsimConfig):
     unsupported += unsupported_pce
     person_pce, unsupported_pce = person_vehicle_pce(cfg, population)
     unsupported += unsupported_pce
+    max_speeds, unsupported_speeds = mode_max_speeds(cfg)
+    unsupported += unsupported_speeds
+    max_speeds = {m: v for m, v in max_speeds.items() if m in network.modes}
     return Scenario(network, population, teleported_modes=modes, transit=transit,
                     simulated_modes=simulated_modes(cfg), mode_pce=pce,
-                    person_pce=person_pce), unsupported
+                    person_pce=person_pce, mode_max_speeds=max_speeds), unsupported
 
 
 def deterministic_modes(cfg: "MatsimConfig") -> tuple:

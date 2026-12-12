@@ -39,6 +39,8 @@ class Scenario:
     simulated_modes: Optional[frozenset] = None
     # network mode -> passenger car equivalents of its vehicles (default 1)
     mode_pce: Mapping[str, float] = field(default_factory=dict)
+    # network mode -> its vehicles' maximum speed [m/s] (see Modes.max_speeds)
+    mode_max_speeds: Mapping[str, float] = field(default_factory=dict)
     # network mode -> PCE of each person's own vehicle, per person index (NaN: the mode's)
     person_pce: Mapping[str, Any] = field(default_factory=dict, repr=False)
     # each person's initial activity end times (a replanning.context.InitialEndTimes),
@@ -48,7 +50,7 @@ class Scenario:
     @cached_property
     def modes(self) -> Modes:
         return Modes(self.network, self.teleported_modes, self.transit, self.person_max_speeds,
-                     self.simulated_modes, self.mode_pce)
+                     self.simulated_modes, self.mode_pce, self.mode_max_speeds)
 
     def with_population(self, population: Population) -> "Scenario":
         return replace(self, population=population)

@@ -159,6 +159,31 @@ def test_leg_ends_by_driving_through_the_activity_link(kind):
     assert no_link == by_node
 
 
+@pytest.mark.parametrize("kind", ROUTER_KINDS)
+@pytest.mark.parametrize("table", [False, True])
+def test_a_maximum_speed_slows_and_can_reroute(kind, table):
+    """``at_least(travel time, a mode's free link times)``: a mode capped at
+    2 m/s finds the long fast road no faster, so takes the short slow one."""
+    from mobslim.routing.traveltime import at_least
+
+    b = NetworkBuilder()
+    for i, x in enumerate((0.0, 200.0, 300.0)):
+        b.add_node(i, x, 0.0)
+    b.add_link("direct", 0, 2, 300.0, 5.0, 1000.0)
+    b.add_link("fast1", 0, 1, 200.0, 30.0, 1000.0)
+    b.add_link("fast2", 1, 2, 200.0, 30.0, 1000.0)
+    net = b.build()
+    base = TravelTimeTable.free_speed(net) if table else FreeSpeedTravelTime(net)
+    free = ROUTERS[kind](net, "car", base).route(0, 2, 0.0)
+    assert [net.link_ids.id(k) for k in free.links] == ["fast1", "fast2"]
+    capped = at_least(base, np.maximum(net.free_speed_travel_times(), net.length / 2.0), net)
+    if kind == "rust":
+        assert isinstance(capped, TravelTimeTable)  # the compiled router takes it
+    route = ROUTERS[kind](net, "car", capped).route(0, 2, 0.0)
+    assert [net.link_ids.id(k) for k in route.links] == ["direct"]
+    assert route.travel_time == pytest.approx(150.0)
+
+
 def test_when_a_leg_does_not_use_the_activity_link():
     net = side_entry()
     a, h = net.node_index("a"), net.node_index("h")

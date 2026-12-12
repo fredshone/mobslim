@@ -106,15 +106,18 @@ def route_many_to_links(
     destination_links: Sequence,
     departure_times: Sequence[float],
     factors: Optional[Sequence[float]] = None,
+    free_times: Optional[np.ndarray] = None,
 ) -> list[Route]:
     """Like :func:`route_many`, but a leg whose destination activity is on a
     link (``destination_links[q]`` not ``None``) ends on that link, as in
     MATSim: it is routed to the link's from-node, then through the link.
 
     Activity links are optional (``None``); see :func:`arrival_link` for when
-    a link is not used. The appended link adds its length and its free-speed
-    time (as MATSim's ``NetworkRoutingModule`` estimates the arrival link)
-    to the route's distance and travel time.
+    a link is not used. The appended link adds its length and its free-flow
+    time (as MATSim's ``NetworkRoutingModule`` estimates the arrival link;
+    ``free_times``, the mode's (:meth:`~mobslim.modes.Modes.free_link_times`),
+    default the network's free-speed times) to the route's distance and
+    travel time.
     """
     from_node = network.from_node
     arrivals = [arrival_link(network, mode, o, ol, d, dl)
@@ -123,7 +126,8 @@ def route_many_to_links(
     routes = route_many(router, origins, targets, departure_times, factors)
     if not any(a is not None for a in arrivals):
         return routes
-    fstt, length = network.free_speed_travel_times(), network.length
+    fstt = network.free_speed_travel_times() if free_times is None else free_times
+    length = network.length
     out = []
     for route, a in zip(routes, arrivals):
         if a is None:
@@ -138,7 +142,8 @@ def route_many_to_links(
 def route_many_to_links_arrays(router, network: Network, mode: str, origins: np.ndarray,
                                origin_links: np.ndarray, destinations: np.ndarray,
                                destination_links: np.ndarray, departure_times: np.ndarray,
-                               factors: Optional[np.ndarray] = None):
+                               factors: Optional[np.ndarray] = None,
+                               free_times: Optional[np.ndarray] = None):
     """:func:`route_many_to_links` as arrays, for routers with
     ``route_many_arrays`` (else ``None``). Activity links are ``-1`` where
     there is none. Returns ``(lengths, links, travel_time, distance)``:
@@ -160,6 +165,6 @@ def route_many_to_links_arrays(router, network: Network, mode: str, origins: np.
     if len(arrival):
         links = np.insert(links, offsets[1:][has], arrival.astype(_I32))
         lengths[has] += 1
-        tt[has] += network.free_speed_travel_times()[arrival]
+        tt[has] += (network.free_speed_travel_times() if free_times is None else free_times)[arrival]
         dist[has] += network.length[arrival]
     return lengths, links, tt, dist
