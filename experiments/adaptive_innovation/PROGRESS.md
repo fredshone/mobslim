@@ -1500,3 +1500,57 @@ score is no sooner settled (one share), or later (per kind). Not worth it.
   Adaptive per kind with the z test (`kind-ratio-churnclock-ztest`);
   `per_kind=False` for one share. Run ids name their scope, so they are
   unaffected.
+
+## Other scenarios (11 Dec, evening)
+
+* Merged origin/perf/routing-fixes (Open Berlin loader, MATSim's distance
+  weighting in the router). It changes Sioux Falls from iteration 0 (the
+  initial car routes), so **all of Sioux Falls is being rerun** on the
+  merged code (84 runs; the old results are in `results_a25ba37`).
+* **`share_max = 1/2` is the default**: on the grid the uncapped share
+  ran to 100% by iteration 12 and stuck (no re-runs, no placebos). Ids
+  without `cap50` are uncapped; the adopted runs are `*-ztest-cap50`.
+* run.py takes scenarios by a run id suffix: `_grid` (multimodal grid,
+  3,000 persons, Sioux Falls's strategy weights), `_berlin1pct`,
+  `_berlin10pct` (Open Berlin v6.4 from its initial plans; its person
+  strategies, added in its Java, are written into
+  `config-replanning.xml`; freight and commercial traffic, 6%, are
+  select-only under every method: Open Berlin reroutes them).
+* analysis.py: per scenario; final window only after innovation stopped
+  (a 1-6 iteration select-only end was averaged with innovating
+  iterations); the freeze machinery removed.
+
+### The grid (3,000 persons, merged code)
+
+Baseline (4.1% annealed to 0): 134.85 at 500 iterations to 135.86 at
+8,000; fitted limit 136.82 (c = 0.27: a long extrapolation, treat with
+care).
+
+| method | iterations | below | saved |
+|---|---|---|---|
+| kind, z test (default) | 119 | 1.40 | 94% |
+| kind, mean test | 163 | 1.30 | 94% |
+| share, mean test | 401 | 1.09 | 91% |
+| share, z test | 75 | 1.95 | 88% (= fixed 50%: pinned at the cap) |
+| 30% -> 0, 1,000 | 1,000 | 1.00 | 85% |
+| 15%, 1,000 | 1,000 | 1.02 | 83% |
+| 5%, 1,000 | 1,000 | 1.34 | 56% |
+
+* The noise is tiny (re-runs score nearly alike), so the share sits at
+  the cap; the gain per innovation falls to the noise while many small
+  improvements remain: adaptive stops sooner and lower than the best
+  naive method, which here is a high rate (unlike Sioux Falls).
+* The z test, with standard errors as large as the noise (3,000
+  persons), stops one share while the gain is twice the noise, and ends
+  select-only a single iteration after the noise has tripled. Per kind it
+  behaves. Decision deferred: Berlin runs per kind with both tests.
+
+### Open Berlin (running)
+
+* 1% (52,263 agents): ~10 s an iteration innovating at 50% with the
+  machine loaded (mobsim ~7 s, replanning ~5 s). Noise ~4e-5 against a
+  gain of 0.3-0.8 early: the share at the cap for a while.
+* Design (decided with Fred): baseline 31% annealed linearly to 0 over
+  250/500/1,000 (+100 select-only); 10% fixed and 30% -> 0 over 500;
+  adaptive per kind (z and mean test) and one share (mean); 3 seeds.
+  10%: baseline over 500 and per kind (both tests), one seed.

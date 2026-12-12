@@ -452,10 +452,13 @@ def run_one(run_id: str) -> None:
 
 # ---------------------------------------------------------------------- batch
 
-def expand(groups) -> list[str]:
+def expand(groups, seeds=None) -> list[str]:
+    """The run ids of groups (or run ids), only ``seeds``' if given."""
     ids = []
     for g in groups:
         ids += GROUPS.get(g, [g])  # a group name, or a run id
+    if seeds:
+        ids = [r for r in ids if parse_run_id(r)["seed"] in seeds]
     return list(dict.fromkeys(ids))
 
 
@@ -496,13 +499,15 @@ def main(argv=None) -> None:
     batch.add_argument("--parallel", type=int, default=8)
     ls = sub.add_parser("list")
     ls.add_argument("groups", nargs="+")
+    for p in (batch, ls):
+        p.add_argument("--seeds", type=int, nargs="+", help="only these seeds' runs")
     args = ap.parse_args(argv)
     if args.cmd == "one":
         run_one(args.run_id)
     elif args.cmd == "batch":
-        run_batch(expand(args.groups), args.parallel)
+        run_batch(expand(args.groups, args.seeds), args.parallel)
     else:
-        for r in expand(args.groups):
+        for r in expand(args.groups, args.seeds):
             print(r, "DONE" if (RESULTS / r / "DONE").exists() else "")
 
 
