@@ -80,7 +80,7 @@ ADAPTIVE = [("Adaptive share", SHARE_RUN, 0), ("Adaptive per kind", KIND_RUN, 1)
 MEAN_RUNS = [("Adaptive share, mean test", "share-ratio-churnclock-cap50_L1500_s{s}", 0),
              ("Adaptive per kind, mean test", "kind-ratio-churnclock-cap50_L1500_s{s}", 1)]
 # scenarios whose baseline lengths don't reach its limit: no limit is drawn
-NO_LIMIT = ("berlin1pct", "berlin10pct")
+UNCONVERGED = ("berlin1pct", "berlin10pct")
 KINDS = [("reroute", "reroute"), ("time", "time"), ("mode", "mode")]
 # final distances: (report key, column title, scale)
 FINAL = [
@@ -803,7 +803,7 @@ def fig_scores(mode, scenario: str = "siouxfalls"):
     ends (its final value); dashed: the baseline's limit."""
     th = THEMES[mode]
     tail = suffix(scenario)
-    lim = None if scenario in NO_LIMIT else limits(scenario=scenario)["score"]
+    lim = None if scenario in UNCONVERGED else limits(scenario=scenario)["score"]
     fig, ax = _fig(7.6, 3.8)
     _style(ax, mode, grid_axis="both")
     handles, finals, lows = {}, [], []
