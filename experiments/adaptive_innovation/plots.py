@@ -48,9 +48,15 @@ from experiments.adaptive_innovation.analysis import (
     fit_asymptote,
     limits,
     metrics,
+    scenario_of,
     suffix,
 )
-from experiments.adaptive_innovation.run import RESULTS, SEEDS, SELECT_TAIL
+from experiments.adaptive_innovation.run import (
+    RESULTS,
+    SEEDS,
+    SELECT_TAIL,
+    parse_run_id,
+)
 from showcase.weaving.report import SERIES, STATIC, THEMES
 
 LENGTH = 1000
@@ -768,9 +774,92 @@ def fig_efficiency(mode, scenario: str = "siouxfalls"):
     _save(fig, "efficiency" + suffix(scenario), mode)
 
 
+def naive_sets(scenario: str = "siouxfalls"):
+    """``(label, run pattern, palette slot)`` of each naive method run on
+    ``scenario`` as MATSim would (``_nw``: no best plans' load), per length."""
+    tail = suffix(scenario)
+    out = []
+    for prefix, label, slot in NAIVE:
+        lengths = sorted({parse_run_id(p.name)["length"] for p in RESULTS.glob(f"{prefix}_L*_nw_s*{tail}")
+                          if done(p.name) and scenario_of(p.name) == scenario})
+        out += [(label, f"{prefix}_L{n}_nw_s{{s}}{tail}", slot) for n in lengths]
+    return out
+
+
+SCENARIO_TITLES = {"siouxfalls": "Sioux Falls", "grid": "multimodal grid",
+                   "berlin1pct": "Open Berlin 1%", "berlin10pct": "Open Berlin 10%"}
+
+
+def fig_scores(mode, scenario: str = "siouxfalls"):
+    """A scenario's results over the iterations (log axis): the mean executed
+    score of the baseline at each length and the naive methods (both as
+    MATSim would run them: no best plans' load; mean of seeds, smoothed),
+    and each seed of Adaptive share and Adaptive per kind; dots: where each
+    ends (its final value); dashed: the baseline's limit."""
+    th = THEMES[mode]
+    tail = suffix(scenario)
+    lim = limits(scenario=scenario)["score"]
+    fig, ax = _fig(7.6, 3.8)
+    _style(ax, mode, grid_axis="both")
+    handles, finals, lows = {}, [], []
+
+    def line(x, y, **kw):
+        y = _smooth(y)
+        lows.append(np.nanmin(y[x >= 10]) if (x >= 10).any() else np.nan)
+        return ax.plot(x, y, **kw)[0]
+
+    def end(x, y, c):
+        ax.scatter([x[-1]], [y], color=c, s=14, lw=0, zorder=6)
+        finals.append(y)
+
+    runs = baseline_runs(scenario=scenario)
+    lengths = sorted({n for n, _ in runs})
+    for i, n in enumerate(lengths):
+        pattern = f"baseline_L{n + SELECT_TAIL}_nw_s{{s}}{tail}"
+        x, y = _seed_mean(pattern, "score_exec_mean")
+        alpha = 0.35 + 0.55 * i / max(len(lengths) - 1, 1)
+        h = line(x, y, color=th["text"], lw=0.9, alpha=alpha, zorder=2)
+        end(x, float(_finals(pattern)["score"].mean()), th["text"])
+    span = f"{lengths[0]:,}-{lengths[-1]:,}" if len(lengths) > 1 else f"{lengths[0]:,}"
+    handles[f"baseline, {span} (darker: longer)"] = h
+    for label, pattern, slot in naive_sets(scenario):
+        x, y = _seed_mean(pattern, "score_exec_mean")
+        h = line(x, y, color=color(slot, mode), lw=0.9, zorder=3)
+        end(x, float(_finals(pattern)["score"].mean()), color(slot, mode))
+        handles[label] = h
+    for label, pattern, slot in ADAPTIVE:
+        for r in ids(pattern + tail):
+            m = metrics(r)
+            x = m["iteration"].to_numpy() + 1
+            h = line(x, m["score_exec_mean"].to_numpy(), color=color(slot, mode), lw=1.4, zorder=4)
+            end(x, float(final_values(r)["score"]), color(slot, mode))
+            handles[label + " (seeds)"] = h
+    ax.axhspan(lim["value"] - lim["se"], lim["value"] + lim["se"], color=th["muted"], alpha=0.15, lw=0, zorder=0)
+    handles[f"its limit ({lim['value']:.2f})"] = ax.axhline(
+        lim["value"], color=th["text"], lw=0.9, ls=(0, (4, 2)), zorder=1)
+    ax.set_xscale("log")
+    ax.set_xticks([1, 10, 100, 1000, 10000])
+    ax.set_xticklabels(["1", "10", "100", "1k", "10k"])
+    ax.minorticks_off()
+    ax.set_xlim(1, 12000)
+    lo = min(min(finals), np.nanmin(lows))  # everything from iteration 10
+    top = lim["value"]
+    ax.set_ylim(lo - 0.05 * (top - lo), top + 0.08 * (top - lo))
+    ax.set_ylabel("mean executed score", color=th["muted"], fontsize=8)
+    ax.set_xlabel("iteration (log scale; smoothed); dots: each run's final score; "
+                  "baseline and naive: no best plans' load, mean of seeds", color=th["muted"], fontsize=8)
+    ax.set_title(SCENARIO_TITLES.get(scenario, scenario), color=th["text"], fontsize=9, loc="left")
+    fig.tight_layout(rect=(0, 0.2, 1, 1))
+    _fig_legend(fig, list(handles.values()), list(handles.keys()), mode, ncol=3)
+    _save(fig, "scores" + tail, mode)
+
+
 def main():
     report = json.loads((RESULTS / "report.json").read_text())
     for mode in ("light", "dark"):
+        for scenario in ("siouxfalls", "grid", "berlin1pct", "berlin10pct"):
+            if baseline_runs(scenario=scenario):
+                fig_scores(mode, scenario)
         fig_baseline_lengths(mode)
         fig_baseline_convergence(mode)
         fig_naive_scores(mode)

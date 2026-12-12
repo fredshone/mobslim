@@ -1,51 +1,116 @@
 # Adaptive innovation
 
-MATSim replans with a small, fixed, random share of agents trying something
-new each iteration (a route, activity times or a mode) while the rest pick
-one of the plans they remember. It works, but it is slow: Sioux Falls is
-usually run for thousands of iterations. This page asks how few iterations
-can get close to where those runs are heading.
+MATSim replans with a small, fixed share of agents trying something new
+each iteration (a route, activity times or a mode) while the rest pick one
+of the plans they remember. The share has to be tuned, and the runs are
+long: Sioux Falls is usually run for thousands of iterations.
 
-* **The baseline heads for a limit, slowly.** MATSim's strategies, run as
-  MATSim would, with innovation annealed from 4% to 0 over 500 to 8,000
-  iterations: on Sioux Falls the score approaches **20.29 ± 0.01**, each
-  doubling of the length closing about a third of the remaining gap. Every
-  run on this page is measured against its scenario's limit.
-* **Adaptive per kind gets within 0.20 of the limit in about 109
-  iterations**, and stops by itself. The baseline needs about 1,840
-  iterations for that score: **94% fewer iterations**. MATSim's way, a
-  fixed rate for 1,000 iterations, at best (5% innovation) gets within
-  0.30; the baseline needs only 960 iterations for that.
-* **It sets its own rate, and decides when to stop.** The share of agents
-  innovating is the gain from innovating as a fraction of the gain plus the
-  scoring noise, at most a half. Both are measured the same way: the gain
-  on every new plan, the noise on *placebos* (re-runs of agents' best
-  plans, treated as if they were new). Innovation stops once the gain is no
-  longer significantly above the noise, and the noise no longer falling,
-  for one plan change per agent. Select-only then runs until the noise is
-  no longer significantly above where it was.
-* **One share, or a share per kind of innovation.** Adaptive share sets one
-  share for all innovation: 0.24 below the limit in about 118 iterations
-  (91% saved). Adaptive per kind, the default, sets one per kind (reroute,
-  activity times, mode), each kind's gain pulled towards the pooled gain.
-  It gets closer, in fewer iterations: activity-time changes pay most and
-  get the largest share.
-* **The adaptive methods load the network as the agents' best plans
-  would**; the baseline and the naive methods don't, as MATSim wouldn't.
-  That is part of the saving: against the baseline with the best plans'
-  load, Adaptive per kind saves 90%.
-  [See below](#loading-the-network-as-the-best-plans-would).
-* **The price is the car share**: 3.0-3.6 points short of the limit when
-  the run stops. The naive methods get it right, but their trips are 21-58%
-  longer than the 8,000-iteration runs' (the adaptive methods': 7% shorter).
-* **On a small multimodal grid** (3,000 agents, little congestion)
-  Adaptive per kind saves as much (94%), but there high fixed rates do well
-  and end closer to the limit, and with one share the stop comes too early
-  ([below](#another-scenario-a-multimodal-grid)). Open Berlin is under way.
+**Adaptive innovation sets the share itself, and stops by itself.** Every
+iteration it measures the *gain*, how much agents' new plans improve on
+their best, and the *noise*, the same measure on *placebos*: re-runs of
+best plans, treated as if they were new. Then:
 
-## The baseline and its limit
+* **The share innovating** is `gain / (gain + noise)`, at most a half, set
+  per kind of innovation (reroute, activity times, mode) by default.
+* **Innovation stops** once the gain is no longer significantly above the
+  noise; select-only then runs until the noise has settled.
+* **The network is loaded as the agents' best plans would load it**, not
+  as the plans being tried do.
 
-**The baseline** is MATSim's Sioux Falls 2014 config (84,110 agents;
+The details are [below](#adaptive-innovation-how-it-works).
+
+## Results
+
+Each scenario compares three ways of running MATSim's strategies:
+
+* **the baseline**: innovation annealed from 4% to 0 over 500 to 8,000
+  iterations, as MATSim would run it. Its scores head for a limit, which
+  every run is measured against;
+* **naive methods**: a fixed rate (5%, 10% or 15%), or 30% annealed to 0,
+  for 1,000 iterations;
+* **Adaptive share** (one share for all innovation) and **Adaptive per
+  kind** (the default), which stop by themselves.
+
+The baseline and the naive methods load the network as MATSim does, with
+every agent's plan; only the adaptive methods load it as the best plans
+would. [How the comparison is made](#how-the-comparison-is-made).
+
+| Scenario | Agents | Adaptive per kind | Best naive method (1,000 iterations) | The baseline needs, for Adaptive per kind's score |
+|---|---|---|---|---|
+| Sioux Falls | 84,110 | **109 iterations, 0.20 below the limit** | 5% innovation: 0.30 below | 1,840 iterations: **94% saved** |
+| Multimodal grid | 3,000 | **119 iterations, 1.40 below the limit** | 30% annealed to 0: 1.00 below | 1,930 iterations: **94% saved** |
+| Open Berlin 1% | 52,263 | running | running | running |
+
+Mean of 3 seeds. Scores are mean executed scores, in each scenario's own
+units.
+
+### Sioux Falls
+
+```{image} ../_static/showcase/adaptive_scores_light.svg
+:class: only-light
+:alt: Sioux Falls: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
+```
+```{image} ../_static/showcase/adaptive_scores_dark.svg
+:class: only-dark
+:alt: Sioux Falls: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
+```
+
+* **Adaptive per kind gets within 0.20 of the limit in 109 iterations**;
+  the baseline needs 1,840. Adaptive share: 0.24 in 118 (91% saved).
+* **No naive rate comes close.** The best, 5% innovation, ends 0.30 below
+  the limit after 1,000 iterations: no better than the baseline over 1,000.
+  Higher rates climb faster but end lower, losing 0.1-0.3 when innovation
+  stops and the cars return to roads their plans weren't scored on.
+* **Part of the saving is the load.** Against a baseline that also loads
+  the network as the best plans would, Adaptive per kind saves 90%
+  ([below](#loading-the-network-as-the-best-plans-would)).
+* **The price is the car share**, 3.0-3.6 points short when the adaptive
+  runs stop: cars are still returning. Their trips are 7% shorter than the
+  8,000-iteration runs'; the naive methods' are 21-58% longer.
+
+| Run | Iterations | Score | Car share (points) | Trip duration | Car trip duration | Trip distance |
+|---|---|---|---|---|---|---|
+| 5% innovation (best naive) | 1,000 | -0.295 | -0.4 | +21% | +37% | -0.1% |
+| **Adaptive share** | **118** | **-0.240** | -3.6 | -7% | -33% | -0.3% |
+| **Adaptive per kind** | **109** | **-0.202** | -3.0 | -7% | -31% | -0.6% |
+
+Score and car share: differences from the baseline's limit; trip
+durations: relative to the 8,000-iteration runs; distance: relative to its
+limit. Mean of 3 seeds.
+
+### Multimodal grid
+
+```{image} ../_static/showcase/adaptive_scores_grid_light.svg
+:class: only-light
+:alt: Multimodal grid: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
+```
+```{image} ../_static/showcase/adaptive_scores_grid_dark.svg
+:class: only-dark
+:alt: Multimodal grid: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
+```
+
+* **Adaptive per kind saves as much: 94%.** It ends 1.40 below the limit
+  in 119 iterations; the baseline needs 1,930.
+* **But here high fixed rates do better**: 30% annealed to 0 ends 1.00
+  below, and every naive method beats the baseline over its own length. On
+  a small, lightly congested network plans hardly interfere, so more
+  innovation keeps finding small gains; adaptive innovation stops when the
+  gain per innovation reaches the noise, with gains left.
+* **With one share, the stop comes too early** (75 iterations, 1.95
+  below): on 3,000 agents gain and noise are measured too imprecisely
+  ([stopping](#stopping)).
+* **The baseline converges very slowly**: 8,000 iterations still end 0.96
+  below a limit that is a long extrapolation.
+
+### Open Berlin
+
+Open Berlin v6.4, 1% and 10%, from its initial plans: running.
+
+## How the comparison is made
+
+### The baseline and its limit
+
+On Sioux Falls, **the baseline** is MATSim's Sioux Falls 2014 config (84,110 agents;
 ReRoute, SubtourModeChoice over car, pt and walk, TimeAllocationMutator and
 ChangeExpBeta; 6 plans per agent), run in MobSlim with HermesSim as MATSim
 would (every agent loading the network), with innovation annealed linearly
@@ -97,7 +162,7 @@ iterations. *N* is 500, 1,000, 2,000, 4,000 and 8,000, 3 seeds each:
   to 2,000 iterations (13.3 to 15.6 min), then shorter (14.5 min at 8,000).
   They are measured against the 8,000-iteration runs.
 
-Every run below is measured against these limits: its final state (the
+Every run is measured against its scenario's limits: its final state (the
 mean of its last 10 iterations, all after innovation stopped) less the
 limit, for the score, the mode shares and trip distance. Trip durations,
 which have no limit, are measured against the 8,000-iteration runs, the
@@ -108,12 +173,12 @@ baseline needs to reach any score: `N = 1000 (gap / 0.27)^(-1/0.54)`,
 plus the 100 select-only iterations, for a score `gap` below the limit. So
 a method can be judged by the iterations it saves for the score it gets.
 
-## The naive methods
+### The naive methods
 
 **The naive methods** are run as MATSim would: 5%, 10% and 15% innovation,
 and 30% annealed linearly to 0, for 1,000 iterations, the last 100
 select-only, with everyone loading the network (no best plans' load), 3
-seeds.
+seeds. On Sioux Falls:
 
 ```{image} ../_static/showcase/adaptive_naive_scores_light.svg
 :class: only-light
@@ -148,13 +213,11 @@ seeds.
   8,000-iteration runs', car trips 37-117%. The mode shares are right (car
   within 0.5 points) and distances within about 1%.
 
-## Results
+### The saving
 
-The best naive method, 5% innovation for 1,000 iterations as MATSim would
-run it, against
-[Adaptive share](#adaptive-innovation-how-it-works) and
-[Adaptive per kind](#a-share-per-kind-of-innovation), which stop by
-themselves, placed on the baseline's curve:
+Each run is placed on the baseline's curve: the iterations the baseline
+needs for the run's final score, against the iterations the run took. On
+Sioux Falls:
 
 ```{image} ../_static/showcase/adaptive_efficiency_light.svg
 :class: only-light
@@ -174,61 +237,19 @@ themselves, placed on the baseline's curve:
 Mean of 3 seeds. Below 600 iterations (the shortest baseline) the curve
 is extrapolated (dotted in the figure).
 
-```{image} ../_static/showcase/adaptive_results_final_light.svg
-:class: only-light
-:alt: Final score, car share, trip duration and trip distance of the best naive method, Adaptive share and Adaptive per kind, against the baseline's limit
-```
-```{image} ../_static/showcase/adaptive_results_final_dark.svg
-:class: only-dark
-:alt: Final score, car share, trip duration and trip distance of the best naive method, Adaptive share and Adaptive per kind, against the baseline's limit
-```
-
-```{image} ../_static/showcase/adaptive_results_iterations_light.svg
-:class: only-light
-:alt: Score, car share, trip duration and trip distance over iterations for the best naive method, Adaptive share and Adaptive per kind, against the baseline's limit
-```
-```{image} ../_static/showcase/adaptive_results_iterations_dark.svg
-:class: only-dark
-:alt: Score, car share, trip duration and trip distance over iterations for the best naive method, Adaptive share and Adaptive per kind, against the baseline's limit
-```
-
-| Run | Iterations | Score | Car share (points) | Trip duration | Car trip duration | Trip distance |
-|---|---|---|---|---|---|---|
-| 5% innovation (best naive) | 1,000 | -0.295 | -0.4 | +21% | +37% | -0.1% |
-| **Adaptive share** | **118** | **-0.240** | -3.6 | -7% | -33% | -0.3% |
-| **Adaptive per kind** | **109** | **-0.202** | -3.0 | -7% | -31% | -0.6% |
-
-Score and car share: differences from the baseline's limit; trip
-durations: relative to the 8,000-iteration runs; distance: relative to its
-limit. Mean of 3 seeds.
-
-* **Adaptive per kind beats the best naive method in a tenth of the
-  iterations**: 0.202 below the limit in 109 iterations, against 0.295 in
-  1,000. The baseline needs 1,840 iterations to match it (94% saved), and
-  only 960 to match 5% innovation, which takes 4% more.
-* **Per kind is ahead of one share**: closer to the limit (0.202 against
-  0.240) in fewer iterations (109 against 118), and its seeds agree closely
-  (0.201-0.203, against 0.228-0.259). It spends more of its innovation on
-  activity times, which pay most ([below](#a-share-per-kind-of-innovation)).
-* **Part of the saving is the load.** The adaptive methods load the
-  network as the best plans would; the baseline, as MATSim, doesn't. With
-  the best plans' load, the baseline needs about 1,150 iterations for
-  Adaptive per kind's score: 90% saved (Adaptive share: 88%)
-  ([below](#loading-the-network-as-the-best-plans-would)).
-* **Their trips are shorter than the 8,000-iteration runs'**: 7%, car
-  trips 31-33%, against 21% and 37% longer for 5% innovation, which ends
-  with cars back on roads its car plans weren't scored on.
-* **The car share is short**: cars are still returning when the adaptive
-  methods stop, 3.0 (per kind) and 3.6 points (one share) short. 5%
-  innovation gets it about right (0.4 short).
-
-## Another scenario: a multimodal grid
+### The grid
 
 The same comparison on MobSlim's multimodal grid (`grids.scenario`): 3,000
 agents choosing car, pt or walk on a small, lightly congested network,
 with Sioux Falls's strategies and weights (4% innovation). The baseline is
 annealed over 500 to 8,000 iterations; the naive methods run for 1,000
 without the best plans' load; 3 seeds each.
+
+* **The baseline converges more slowly than on Sioux Falls**: from 134.85 at 500
+  iterations to 135.86 at 8,000. Its fit, `136.82 - 1.65 (N/1000)^-0.27`,
+  closes only a sixth of the gap per doubling, so the limit, 136.82 ±
+  0.04, is a long extrapolation, and every run ends 1 or more below it.
+  The mode shares settle at once (car 69.8%).
 
 ```{image} ../_static/showcase/adaptive_efficiency_grid_light.svg
 :class: only-light
@@ -252,29 +273,6 @@ without the best plans' load; 3 seeds each.
 
 Mean of 3 seeds.
 
-* **The baseline converges even more slowly**: from 134.85 at 500
-  iterations to 135.86 at 8,000. Its fit, `136.82 - 1.65 (N/1000)^-0.27`,
-  closes only a sixth of the gap per doubling, so the limit, 136.82 ±
-  0.04, is a long extrapolation, and every run ends 1 or more below it.
-  The mode shares settle at once (car 69.8%).
-* **Here the high rates win**: every naive method beats the baseline over
-  its own length, and 30% annealed to 0 ends closest. On a lightly
-  congested network agents' plans hardly interfere: more innovation finds
-  more of the many small improvements, at little cost.
-* **Adaptive per kind saves as much as on Sioux Falls** (94%), but stops
-  further from the limit than the best naive method (1.40 below, against
-  1.00). It stops when the gain per innovation is no longer significantly
-  above the noise, while many small improvements remain. Its trips are
-  within 4% of the 8,000-iteration runs', its car share within 0.1 point.
-* **With one share, the z test stops too early.** Re-runs score nearly
-  alike here, so the share sits at its cap all along (the runs are
-  identical to a share fixed at 50%). On 3,000 agents the standard error is
-  2-3 times the noise itself, so the margin is wide: innovation stops
-  while the gain is still several times the noise, select-only ends within
-  2 iterations, and the run ends 1.95 below the limit, 3.3 points short of
-  cars. Comparing the means ends 1.09 below, but takes 401 iterations. Per
-  kind, the two tests are close (1.40 in 119 iterations; 1.30 in 163).
-
 ## Adaptive innovation: how it works
 
 How many agents should innovate? Adaptive share measures, every iteration:
@@ -297,12 +295,13 @@ Gain equal to the noise: half innovate; a tenth of it: 9%. Runs start at
 is where the placebos come from. Where re-runs barely change their scores
 (a small, uncongested scenario), the noise is tiny, the uncapped share runs
 to 100%, nobody re-runs their best plan, and gain and noise are no longer
-measured (on the grid below, by iteration 12). On Sioux Falls the
-uncapped share was 50-65%, so the cap changes little there. Once the gain has been no longer significantly above the noise, with
-the noise no longer falling, for one plan change per agent, innovation
-stops; select-only iterations follow until the noise is no longer
-significantly above where it was when innovation stopped
-([stopping](#stopping)).
+measured (on the grid, by iteration 12). On Sioux Falls the uncapped
+share was 50-65%, so the cap changes little there.
+
+Once the gain has been no longer significantly above the noise, with the
+noise no longer falling, for one plan change per agent, innovation stops;
+select-only iterations follow until the noise is no longer significantly
+above where it was when innovation stopped ([stopping](#stopping)).
 
 ```python
 from mobslim.replanning.adaptive import AdaptiveShare, AdaptiveShareParams
@@ -443,7 +442,7 @@ come from noise. The share drops straight to 0: select-only.
   share stops later (48-54, not 37-48) and ends 0.223 below in 140
   iterations: a little closer, later. On a small population the standard
   errors are large, and the z test can stop too early
-  ([the grid](#another-scenario-a-multimodal-grid)).
+  ([the grid](#multimodal-grid)).
 * **One plan change per agent**: each iteration both hold, the churn rate
   is added to a count (about 0.5 when half the agents innovated), and
   innovation stops when the count reaches 1. If either fails, the count
