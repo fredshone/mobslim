@@ -1554,3 +1554,20 @@ care).
   250/500/1,000 (+100 select-only); 10% fixed and 30% -> 0 over 500;
   adaptive per kind (z and mean test) and one share (mean); 3 seeds.
   10%: baseline over 500 and per kind (both tests), one seed.
+
+### Sioux Falls rerun on the merged code (12 Dec, done: 84 runs, none failed)
+
+| method | iterations | below | saved |
+|---|---|---|---|
+| kind, z test (default) | 109 | 0.202 | 94% |
+| kind, mean test | 118 | 0.201 | 94% |
+| share, z test | 118 | 0.240 | 91% |
+| share, mean test | 140 | 0.223 | 91% |
+| 10% fixed, 1,000 (with load) | 1,000 | 0.136 | 73% |
+| 30% -> 0, 1,000 (with load) | 1,000 | 0.157 | 65% |
+| 5% fixed, 1,000 (no load) | 1,000 | 0.295 | -4% |
+
+Per kind the two tests tie on quality; z stops ~9 iterations sooner.
+Open Berlin restarted with one seed per method (Fred, 12 Dec) after the
+first attempt ran out of memory alongside Sioux Falls; memory is logged
+per run (scratchpad memory.log.peaks) to size the 10% runs.
