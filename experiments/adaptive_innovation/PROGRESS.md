@@ -1642,3 +1642,24 @@ now the mean test (`*-ratio-churnclock-cap50`), `ztest` the z test; the
 docs page and plots use the mean-test runs. Open: a brake for nearly
 deterministic scenarios (noise ~0), where adaptive never stops.
 Berlin 10% skipped for now (Fred).
+
+### Open Berlin ran at full road capacity (12 Dec evening)
+
+Every Berlin run so far is invalid: `build` passed its own
+`HermesSim(HermesSimParams())`, which replaced the mobsim translated from
+the config, so qsim.flowCapacityFactor / storageCapacityFactor = 0.01
+never reached it (no warning: they count as translated). 1% of demand on
+100% capacity: no congestion, hence the noise ~1e-5. The earlier note
+"capacity factors 0.01 are read" checked the parser, not the mobsim.
+Sioux Falls (factors 1.0) and the grid are unaffected.
+
+Fix: `Setup.capacity`, the config's capacity factors, passed to
+HermesSim (stuck and end time stay HermesSim's defaults, as for Sioux
+Falls); recorded as `mobsim_capacity` in each run's config.json. Iteration
+0 at 0.01: car trips 2.6 h (HermesSim, 77 stuck), QSim per the config
+1.8 h (2,414 stuck at its 36 h end): the free-speed initial plans
+congest badly in both. Old runs moved to `results_nocapacity`; the docs'
+Berlin results are pulled until the rerun. The switch to the mean test
+rested partly on Berlin (and on the grid, still valid): to revisit.
+PT runs on pt-only links (unaffected by the road factors); transit
+vehicles keep full capacity (bus 150, rail 200) at 1% of riders.

@@ -233,6 +233,9 @@ class Setup:
         from mobslim import Controller
 
         self.name = scenario
+        # the mobsim's capacity factors: the scenario's sample size (its
+        # config's qsim ones; 1 on the grid). HermesSim's defaults otherwise.
+        self.capacity = {}
         if scenario == "grid":
             from experiments.adaptive_innovation import grids
             from mobslim.scoring import CharyparNagelScorer
@@ -250,6 +253,11 @@ class Setup:
             self.base = published_strategies(cfg)
             self.modes = MODES if scenario == "siouxfalls" else ("car", "pt", "walk", "bike", "ride")
             self.description = scenario
+            from mobslim.config.matsim import mobsim_params
+
+            qsim = mobsim_params(cfg)[0]
+            self.capacity = {k: qsim[k] for k in ("flow_capacity_factor", "storage_capacity_factor")
+                             if k in qsim}
 
             def make(**kw):
                 return Controller.from_matsim_config(cfg, **kw)
@@ -309,7 +317,7 @@ def build(spec: dict, out: Path):
     base = setup.base
     policy = None
     config = {"scenario": setup.description, "modes": list(setup.modes),
-              "mobsim": "HermesSim (defaults: stuck 10 s, no end time)"}
+              "mobsim": "HermesSim (defaults: stuck 10 s, no end time)", "mobsim_capacity": setup.capacity}
     if method.startswith("fixed") and spec["scenario"].startswith("berlin"):
         # as below, as a share policy, which can leave freight select-only
         from experiments.adaptive_innovation.adaptive_runs import AnnealedShare
@@ -389,7 +397,7 @@ def build(spec: dict, out: Path):
     if weighted == "c":
         weights = UntilIteration(weights, iterations - SELECT_TAIL, policy)
         listeners.append(weights)
-    controller = setup.make(mobsim=HermesSim(HermesSimParams(), weights=weights), strategies=manager,
+    controller = setup.make(mobsim=HermesSim(HermesSimParams(**setup.capacity), weights=weights), strategies=manager,
                             params=ControllerParams(iterations=iterations, seed=seed),
                             listeners=listeners)
     mask = setup.select_only(controller)

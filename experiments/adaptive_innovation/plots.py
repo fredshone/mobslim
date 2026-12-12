@@ -76,7 +76,7 @@ NAIVE = [
 SHARE_RUN = "share-ratio-churnclock-cap50_L1500_s{s}"
 KIND_RUN = "kind-ratio-churnclock-cap50_L1500_s{s}"
 ADAPTIVE = [("Adaptive share", SHARE_RUN, 0), ("Adaptive per kind", KIND_RUN, 1)]
-# Open Berlin: the z test too (it stops at once there; see the docs)
+# Open Berlin: the z test too
 ZTEST_RUNS = [("Adaptive per kind, z test", "kind-ratio-churnclock-ztest-cap50_L1500_s{s}", 1)]
 # scenarios whose baseline lengths don't reach its limit: no limit is drawn
 UNCONVERGED = ("berlin1pct", "berlin10pct")

@@ -13,8 +13,8 @@ then the share rule and the clock, then options (see
 * options: ``cap<p>`` (the share at most ``p``%), ``hold`` (the share
   holds while the noise falls), ``ztest`` (the margin ``N + z se``, and
   select-only ends once the noise is no longer significantly above its
-  floor; the policy's default from 11 to 12 Dec, until it stopped Open
-  Berlin at once; runs without ``ztest`` in their id ran the mean test,
+  floor; the policy's default from 11 to 12 Dec, until it stopped
+  early where gains vary widely; runs without ``ztest`` in their id ran the mean test,
   ``M = N``, the default again), ``rerunmemory`` (tracked plans
   remembered for at least the wait to be run again: for shares above
   1/2). Likewise ``cap50`` is the

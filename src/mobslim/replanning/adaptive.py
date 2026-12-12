@@ -64,8 +64,8 @@ plus ``z`` standard errors of ``G - N`` (from the tracked plans' weights;
 ``stop_test="z"``), so innovation goes on only while the gain is
 significantly above the noise. The z test stops as soon as the gain can't
 be told from the noise: where the gains vary widely early on (a few large
-mode switches) and a re-run's score barely changes (the noise close to 0,
-as in Open Berlin 1%), that is within a few iterations. A window is one plan change per person:
+mode switches) and a re-run's score barely changes (the noise close to 0),
+that is within a few iterations. A window is one plan change per person:
 each iteration adds the churn rate. So one clock, the churn rate, ages the
 tracked plans, draws the placebos and times the stop.
 

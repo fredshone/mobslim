@@ -39,9 +39,9 @@ would. [How the comparison is made](#how-the-comparison-is-made).
 |---|---|---|---|---|
 | Sioux Falls | 84,110 | **118 iterations, 0.20 below the limit** | 5% innovation: 0.30 below | 1,850 iterations: **94% saved** |
 | Multimodal grid | 3,000 | **163 iterations, 1.30 below the limit** | 30% annealed to 0: 1.00 below | 2,520 iterations: **94% saved** |
-| Open Berlin 1% | 52,263 | 1,401 iterations (**no stop**), 118.98 | 30% annealed to 0 (500 iterations): 115.72 | unknown: still rising at 1,100 (118.55) |
+| Open Berlin 1% | 52,263 | being rerun | being rerun | being rerun |
 
-Mean of 3 seeds (Open Berlin: one). Scores are mean executed scores, in
+Mean of 3 seeds. Scores are mean executed scores, in
 each scenario's own units.
 
 ### Sioux Falls
@@ -104,51 +104,10 @@ limit. Mean of 3 seeds.
 
 ### Open Berlin
 
-Open Berlin v6.4 at 1% (52,263 agents), from its initial plans, with its
-own strategies, run as the baseline: innovation annealed from 31% to 0
-over 250, 500 and 1,000 iterations, then 100 select-only. The naive
-methods run for 500 iterations. One seed each.
-
-```{image} ../_static/showcase/adaptive_scores_berlin1pct_light.svg
-:class: only-light
-:alt: Open Berlin 1%: mean executed score over iterations on a log axis for the baseline annealed over 250, 500 and 1,000 iterations, 10% innovation, 30% annealed to 0, Adaptive share and Adaptive per kind, and Adaptive per kind with the z test
-```
-```{image} ../_static/showcase/adaptive_scores_berlin1pct_dark.svg
-:class: only-dark
-:alt: Open Berlin 1%: mean executed score over iterations on a log axis for the baseline annealed over 250, 500 and 1,000 iterations, 10% innovation, 30% annealed to 0, Adaptive share and Adaptive per kind, and Adaptive per kind with the z test
-```
-
-| Run | Iterations | Final score |
-|---|---|---|
-| Baseline, 250 + 100 | 350 | 113.39 |
-| Baseline, 500 + 100 | 600 | 116.74 |
-| Baseline, 1,000 + 100 | 1,100 | 118.55 |
-| 10% innovation | 500 | 112.73 |
-| 30% annealed to 0 | 500 | 115.72 |
-| **Adaptive per kind** | **1,401** | **118.98** |
-| **Adaptive share** | **1,500** | **119.72** |
-| Adaptive per kind, z test | 94 | 108.26 |
-
-* **Adaptive innovation doesn't stop on Berlin.** A plan run again scores
-  almost exactly the same (by about 0.0004 on average, against 0.04 on
-  Sioux Falls), so the noise is close to 0. The gain, still about 1e-4
-  per innovation after 1,000 iterations as new activity times keep finding
-  small improvements, stays above it, and the share stays at its cap: on
-  Berlin, adaptive innovation is 50% innovation. Both runs innovated until
-  the hard cap (1,400 iterations, keeping 100 for select-only).
-* **They end above the longest baseline**, 118.98 and 119.72 against
-  118.55, but in more iterations. The baseline is still rising at 1,100
-  iterations, so there is no limit to measure a saving against.
-* **The adaptive runs climb much faster at first**: 50% innovation with
-  the best plans' load passes 105 at iteration 22 (per kind; one share at
-  33), the baseline at 56-58. While half the agents run untried plans, their
-  executed score then sits near 115, below the baseline's.
-* **The z test stops at once** (iteration 13, 108.26: below every other
-  run): early gains vary so widely that the gain can't be told from the
-  noise ([stopping](#stopping)).
-* **Select-only is no check here either**: per kind ended after one
-  select-only iteration, as the noise was already at its floor; one share
-  ran the full 100.
+Open Berlin v6.4 at 1% (52,263 agents), from its initial plans: being
+rerun. The first runs left the road network at full capacity (the
+config's flow and storage capacity factors of 0.01 didn't reach the
+mobsim), so 1% of Berlin's demand drove on uncongested roads.
 
 ## How the comparison is made
 
@@ -488,10 +447,7 @@ noise. The share drops straight to 0: select-only.
   limit). But it stops when it *can't tell* the gain from the noise, not
   when the gain is shown to be small, so wherever the standard errors are
   large it stops too early. On the grid, with one share, at 75 iterations,
-  1.95 below the limit. On Open Berlin, where a few large mode switches
-  make early gains vary widely (a standard error of 0.49 against a gain of
-  0.62 at iteration 10), at iteration 13, below every other run
-  ([Open Berlin](#open-berlin)). Comparing the means is the default.
+  1.95 below the limit. Comparing the means is the default.
 * **One plan change per agent**: each iteration both hold, the churn rate
   is added to a count (about 0.5 when half the agents innovated), and
   innovation stops when the count reaches 1. If either fails, the count
@@ -731,17 +687,15 @@ came in):
   doesn't yet weigh what more iterations would buy against what they cost:
   on the grid, where many small gains remain, it stops far from the limit.
 * **Adaptive innovation needs measurable noise.** Where a re-run barely
-  changes its score, as on Open Berlin 1%, the noise is close to 0: the
-  share sits at its cap and innovation never stops, so adaptive innovation
-  is just 50% innovation up to the hard cap. A brake for nearly
-  deterministic scenarios (say, stopping once the gain is a small part of
-  what it was early on) is not yet designed.
+  changes its score, the noise is close to 0: the share sits at its cap
+  and innovation may never stop. A brake for nearly deterministic
+  scenarios (say, stopping once the gain is a small part of what it was
+  early on) is not yet designed.
 * **The car share ends short**: cars are still returning when select-only
   ends. The load gets the number of drivers right but not where they
   travel, and select-only can't repair stale car plans. Rerouting stored
   plans before they are selected again may close the gap.
-* **Three scenarios, one mobsim in the runs** (Open Berlin 10% not yet
-  run):
+* **Two scenarios, one mobsim in the runs** (Open Berlin being rerun):
   QSim, AgentSim, PSim and HermesSim all take weights (DSim raises an error
   if given them).
 * **Choosing who innovates doesn't help yet.** Per agent and kind:
