@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import os
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +48,7 @@ from experiments.adaptive_innovation.analysis import (
     fit_asymptote,
     limits,
     metrics,
+    suffix,
 )
 from experiments.adaptive_innovation.run import RESULTS, SEEDS, SELECT_TAIL
 from showcase.weaving.report import SERIES, STATIC, THEMES
@@ -207,10 +208,11 @@ def _end_marker(ax, pattern, key, scale, xmax, c):
     return None
 
 
-def _best_naive(report=None) -> tuple:
-    """The naive method (as MATSim would run it) with the best mean final score."""
-    return max(NAIVE, key=lambda m: _finals(naive_pattern(m[0]))["score"].mean()
-               if ids(naive_pattern(m[0])) else -np.inf)
+def _best_naive(report=None, tail: str = "") -> tuple:
+    """The naive method (as MATSim would run it) with the best mean final
+    score (``tail``: a scenario's run id suffix)."""
+    return max(NAIVE, key=lambda m: _finals(naive_pattern(m[0]) + tail)["score"].mean()
+               if ids(naive_pattern(m[0]) + tail) else -np.inf)
 
 
 # ------------------------------------------------------- over the iterations
@@ -600,9 +602,10 @@ CONVERGE = [("score", "score_exec_mean", "mean executed score", 1.0),
             ("trip_time_car", "trip_time_car", "car trip duration (min)", 1 / 60)]
 
 
-def baseline_finals() -> pd.DataFrame:
+def baseline_finals(scenario: str = "siouxfalls") -> pd.DataFrame:
     """Final values of every baseline length's seeds, with ``length``."""
-    return pd.DataFrame([{"length": n, "run": r, **final_values(r)} for n, r in baseline_runs()])
+    return pd.DataFrame([{"length": n, "run": r, **final_values(r)}
+                         for n, r in baseline_runs(scenario=scenario)])
 
 
 def fig_baseline_lengths(mode):
@@ -682,11 +685,12 @@ def fig_baseline_convergence(mode):
 
 
 # runs placed on the baseline's curve: (label, pattern, palette slot, marker)
-def efficiency_runs():
-    p, label, slot = _best_naive()
-    return [(f"{label} (best naive)", naive_pattern(p), slot, "s"),
-            ("Adaptive share", SHARE_RUN, 0, "o"),
-            ("Adaptive per kind", KIND_RUN, 1, "D")]
+def efficiency_runs(scenario: str = "siouxfalls"):
+    tail = suffix(scenario)
+    p, label, slot = _best_naive(tail=tail)
+    return [(f"{label} (best naive)", naive_pattern(p) + tail, slot, "s"),
+            ("Adaptive share", SHARE_RUN + tail, 0, "o"),
+            ("Adaptive per kind", KIND_RUN + tail, 1, "D")]
 
 
 def _iterations(run):
@@ -705,13 +709,15 @@ def saving(pattern) -> dict:
             "saving": 1 - it / need}
 
 
-def fig_efficiency(mode):
+def fig_efficiency(mode, scenario: str = "siouxfalls"):
     """Final score against the iterations a run took (log axis): the
     baseline's lengths (annealed 4% -> 0, +100 select-only) with their fit
     ``y_inf + b N^-c`` (N the annealing length), and the other methods as
     points (mean of seeds; bars: the seeds' range of scores)."""
     th = THEMES[mode]
-    d = baseline_finals()
+    d = baseline_finals(scenario)
+    runs_of = efficiency_runs(scenario)
+    need = partial(baseline_equivalent, scenario=scenario)
     if d.empty:
         return
     fig, ax = _fig(7.0, 3.6)
@@ -732,7 +738,7 @@ def fig_efficiency(mode):
         ax.axhspan(y_inf - se, y_inf + se, color=th["muted"], alpha=0.15, lw=0, zorder=0)
         (ha,) = [ax.axhline(y_inf, color=th["text"], lw=0.9, ls=(0, (4, 2)), zorder=1)]
         handles[f"its limit ({y_inf:.2f})"] = ha
-    for label, pattern, slot, marker in efficiency_runs():
+    for label, pattern, slot, marker in runs_of:
         runs = ids(pattern)
         if not runs:
             continue
@@ -743,22 +749,23 @@ def fig_efficiency(mode):
                     color=c, ms=7 if marker == "*" else 5, lw=0.9, capsize=0, zorder=5)
         handles[label] = ax.lines[-1]
         # across to the baseline's curve: the iterations it needs for this score
-        ax.plot([x, baseline_equivalent(f.mean())], [f.mean()] * 2, color=c, lw=0.8, ls=(0, (2, 2)), zorder=2)
+        ax.plot([x, need(f.mean())], [f.mean()] * 2, color=c, lw=0.8, ls=(0, (2, 2)), zorder=2)
     ax.set_xscale("log")
     ax.set_xticks([100, 150, 300, 500, 1000, 2000, 4000, 8000])
     ax.set_xticklabels(["100", "150", "300", "500", "1k", "2k", "4k", "8k"])
     ax.minorticks_off()
-    ax.set_xlim(90, 12000)
-    lo = min(d["score"].min(), *(_finals(pattern)["score"].min() for _, pattern, _, _ in efficiency_runs()
+    ax.set_xlim(60, 12000)
+    lo = min(d["score"].min(), *(_finals(pattern)["score"].min() for _, pattern, _, _ in runs_of
                                  if ids(pattern)))
-    ax.set_ylim(lo - 0.08, limits()["score"]["value"] + 0.04)
+    top = limits(scenario=scenario)["score"]["value"]
+    ax.set_ylim(lo - 0.15 * (top - lo), top + 0.08 * (top - lo))
     ax.set_ylabel("final mean executed score", color=th["muted"], fontsize=8)
     ax.set_xlabel("iterations the run took (log scale; mean of 3 seeds; dotted: the curve extrapolated;\n"
                   "dashed: across to the iterations the baseline needs for the same score)",
                   color=th["muted"], fontsize=8)
     fig.tight_layout(rect=(0, 0.24, 1, 1))
     _fig_legend(fig, list(handles.values()), list(handles.keys()), mode, ncol=3)
-    _save(fig, "efficiency", mode)
+    _save(fig, "efficiency" + suffix(scenario), mode)
 
 
 def main():
@@ -769,6 +776,7 @@ def main():
         fig_naive_scores(mode)
         fig_naive_final(report, mode)
         fig_efficiency(mode)
+        fig_efficiency(mode, "grid")
         fig_results_iterations(report, mode)
         fig_results_final(report, mode)
         fig_share(report, mode)
