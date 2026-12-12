@@ -1596,3 +1596,12 @@ holds once bike is fixed (more car, more congestion) is to be seen.
 
 Berlin 10% not started: same bug; and at ~4 GB per 1% run its runs
 may need ~30 GB each (to measure on one run).
+
+### Bike speed fixed (12 Dec, ef9d3a6); Berlin 1% rerun
+
+Modes are now routed at min(link free speed, their vehicle type's
+maximumVelocity), as MATSim does. Berlin bike: 10.7 km/h (Open Berlin's
+survey: 10.3 plus access/egress); bike share holds at 16% over the first
+iterations. The fast-bike runs are in `results_fastbike` (not results).
+Berlin 1% (seed 1) rerun from 12 Dec afternoon; the stop rule is judged
+on it (decided with Fred: rerun first, then decide).
