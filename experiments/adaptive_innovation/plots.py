@@ -76,6 +76,11 @@ NAIVE = [
 SHARE_RUN = "share-ratio-churnclock-ztest-cap50_L1500_s{s}"
 KIND_RUN = "kind-ratio-churnclock-ztest-cap50_L1500_s{s}"
 ADAPTIVE = [("Adaptive share", SHARE_RUN, 0), ("Adaptive per kind", KIND_RUN, 1)]
+# Open Berlin: both stop tests (the z test stops at once there; see the docs)
+MEAN_RUNS = [("Adaptive share, mean test", "share-ratio-churnclock-cap50_L1500_s{s}", 0),
+             ("Adaptive per kind, mean test", "kind-ratio-churnclock-cap50_L1500_s{s}", 1)]
+# scenarios whose baseline lengths don't reach its limit: no limit is drawn
+NO_LIMIT = ("berlin1pct", "berlin10pct")
 KINDS = [("reroute", "reroute"), ("time", "time"), ("mode", "mode")]
 # final distances: (report key, column title, scale)
 FINAL = [
@@ -798,7 +803,7 @@ def fig_scores(mode, scenario: str = "siouxfalls"):
     ends (its final value); dashed: the baseline's limit."""
     th = THEMES[mode]
     tail = suffix(scenario)
-    lim = limits(scenario=scenario)["score"]
+    lim = None if scenario in NO_LIMIT else limits(scenario=scenario)["score"]
     fig, ax = _fig(7.6, 3.8)
     _style(ax, mode, grid_axis="both")
     handles, finals, lows = {}, [], []
@@ -827,27 +832,33 @@ def fig_scores(mode, scenario: str = "siouxfalls"):
         h = line(x, y, color=color(slot, mode), lw=0.9, zorder=3)
         end(x, float(_finals(pattern)["score"].mean()), color(slot, mode))
         handles[label] = h
-    for label, pattern, slot in ADAPTIVE:
+    adaptive = [(label + (", z test" if lim is None else ""), pattern, slot, "-") for label, pattern, slot in ADAPTIVE]
+    if lim is None:
+        adaptive += [(label, pattern, slot, (0, (3, 1.5))) for label, pattern, slot in MEAN_RUNS]
+    for label, pattern, slot, ls in adaptive:
         for r in ids(pattern + tail):
             m = metrics(r)
             x = m["iteration"].to_numpy() + 1
-            h = line(x, m["score_exec_mean"].to_numpy(), color=color(slot, mode), lw=1.4, zorder=4)
+            h = line(x, m["score_exec_mean"].to_numpy(), color=color(slot, mode), lw=1.4, ls=ls, zorder=4)
             end(x, float(final_values(r)["score"]), color(slot, mode))
-            handles[label + " (seeds)"] = h
-    ax.axhspan(lim["value"] - lim["se"], lim["value"] + lim["se"], color=th["muted"], alpha=0.15, lw=0, zorder=0)
-    handles[f"its limit ({lim['value']:.2f})"] = ax.axhline(
-        lim["value"], color=th["text"], lw=0.9, ls=(0, (4, 2)), zorder=1)
+            handles[label + ("" if lim is None else " (seeds)")] = h
+    if lim is not None:
+        ax.axhspan(lim["value"] - lim["se"], lim["value"] + lim["se"], color=th["muted"], alpha=0.15, lw=0,
+                   zorder=0)
+        handles[f"its limit ({lim['value']:.2f})"] = ax.axhline(
+            lim["value"], color=th["text"], lw=0.9, ls=(0, (4, 2)), zorder=1)
     ax.set_xscale("log")
     ax.set_xticks([1, 10, 100, 1000, 10000])
     ax.set_xticklabels(["1", "10", "100", "1k", "10k"])
     ax.minorticks_off()
     ax.set_xlim(1, 12000)
     lo = min(min(finals), np.nanmin(lows))  # everything from iteration 10
-    top = lim["value"]
+    top = max(finals) if lim is None else lim["value"]
     ax.set_ylim(lo - 0.05 * (top - lo), top + 0.08 * (top - lo))
     ax.set_ylabel("mean executed score", color=th["muted"], fontsize=8)
+    seeds = "one seed" if lim is None else "mean of seeds"
     ax.set_xlabel("iteration (log scale; smoothed); dots: each run's final score; "
-                  "baseline and naive: no best plans' load, mean of seeds", color=th["muted"], fontsize=8)
+                  f"baseline and naive: no best plans' load, {seeds}", color=th["muted"], fontsize=8)
     ax.set_title(SCENARIO_TITLES.get(scenario, scenario), color=th["text"], fontsize=9, loc="left")
     fig.tight_layout(rect=(0, 0.2, 1, 1))
     _fig_legend(fig, list(handles.values()), list(handles.keys()), mode, ncol=3)
