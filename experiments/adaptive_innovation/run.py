@@ -73,11 +73,11 @@ GRID_PERSONS = 3000
 ADAPTIVE_MAX = 1500
 SCOPES = ("share", "kind")
 ADAPTIVE_GROUPS = {
-    # Adaptive share and per kind, the policy's defaults (11 Dec: fixed, one
-    # clock, the z test, the share at most 1/2)
-    "adopted": [f"{c}-ratio-churnclock-ztest-cap50" for c in SCOPES],
-    # ... with the mean test (the gain no more than the noise; back to the floor)
-    "meantest": [f"{c}-ratio-churnclock-cap50" for c in SCOPES],
+    # Adaptive share and per kind with the z test (the default 11-12 Dec)
+    "ztest": [f"{c}-ratio-churnclock-ztest-cap50" for c in SCOPES],
+    # ... with the mean test (the gain no more than the noise; back to the
+    # floor): the policy's defaults (one clock, the share at most 1/2)
+    "adopted": [f"{c}-ratio-churnclock-cap50" for c in SCOPES],
     # controls: the share fixed at 50% (the cap) and 60%, the same stops
     "control": ["share-fixed50-churnclock-ztest", "share-fixed60-churnclock-ztest"],
     # the share (G - M) / G, at least 10%, holding while the noise falls
@@ -117,7 +117,7 @@ KNOWN_METHODS = {"baseline", "reference", "refshort", "fast", "fast100", "r15", 
 GROUPS["fixed"] = [r for g in ("reference", "refshort", "r15", "fast100", "anneal") for r in GROUPS[g]]
 # the grid: Sioux Falls's design (everyone loading the network: the
 # baseline and naive methods as MATSim would run them); <group>_grid
-GRID_GROUPS = ("baselines_nw", "naive_nw", "adopted", "meantest", "control")
+GRID_GROUPS = ("baselines_nw", "naive_nw", "adopted", "ztest", "control")
 GROUPS.update({f"{g}_grid": [f"{r}_grid" for r in GROUPS[g]] for g in GRID_GROUPS})
 # Open Berlin 1%: the baseline (31% annealed linearly to 0, as Sioux Falls's)
 # over 250 to 1,000 iterations, 10% fixed and 30% -> 0 over Open Berlin's

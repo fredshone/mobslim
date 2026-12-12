@@ -55,10 +55,13 @@ sum_k w_k g_k``. Kinds that gain alike innovate exactly as one share would.
 
 **Innovation stops** once the gain is no more than the margin ``M``, with
 the noise no longer falling (no lower than one window ago), for one
-window. ``M`` is ``N`` plus ``z`` standard errors of ``G - N`` (from the
-tracked plans' weights; ``stop_test="z"``, the default), so innovation
-goes on only while the gain is significantly above the noise;
-``stop_test="mean"``: ``M = N``. A window is one plan change per person:
+window. ``M`` is ``N`` (``stop_test="mean"``, the default), or ``N``
+plus ``z`` standard errors of ``G - N`` (from the tracked plans' weights;
+``stop_test="z"``), so innovation goes on only while the gain is
+significantly above the noise. The z test stops as soon as the gain can't
+be told from the noise: where the gains vary widely early on (a few large
+mode switches) and a re-run's score barely changes (the noise close to 0,
+as in Open Berlin 1%), that is within a few iterations. A window is one plan change per person:
 each iteration adds the churn rate. So one clock, the churn rate, ages the
 tracked plans, draws the placebos and times the stop.
 
@@ -68,9 +71,8 @@ re-run's score, so gain and noise can't be compared; the stop rule's own
 condition, applied to the share).
 
 **Select-only** follows, with each person's selection strategies, until
-the noise is no longer significantly above its value when innovation
-stopped (``z`` of its standard errors; ``stop_test="mean"``: back to that
-value); then the run ends (``state.stop``).
+the noise is back to its value when innovation stopped (``stop_test="z"``:
+no longer significantly above it, by ``z`` of its standard errors); then the run ends (``state.stop``).
 
 Plans are known by their stored score (plan ids change when the store is
 compacted), read after the controller has written it; two plans of one
@@ -150,7 +152,7 @@ class AdaptiveShareParams:
     share_rule: str = "ratio"  # "ratio": G / (G + N); "excess": (G - M) / G; "fixed"
     share_min: float = 0.0  # "excess": the share while innovating is at least this
     share_max: float = 0.5  # the share is at most this (see the module docs)
-    stop_test: str = "z"  # the margin: N + z se ("z") or N ("mean")
+    stop_test: str = "mean"  # the margin: N ("mean") or N + z se ("z")
     hold_while_noise_falls: bool = False  # the share holds while the noise falls
     z: float = 1.645  # "z": one-sided 5%
     max_iterations: int = 1500  # hard cap

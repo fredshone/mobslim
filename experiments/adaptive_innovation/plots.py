@@ -73,12 +73,11 @@ NAIVE = [
 # (label, run pattern, palette slot)
 # the innovation stop: gain not significantly above the placebos' and the placebos' not
 # falling, for one plan change per agent (see adaptive_runs)
-SHARE_RUN = "share-ratio-churnclock-ztest-cap50_L1500_s{s}"
-KIND_RUN = "kind-ratio-churnclock-ztest-cap50_L1500_s{s}"
+SHARE_RUN = "share-ratio-churnclock-cap50_L1500_s{s}"
+KIND_RUN = "kind-ratio-churnclock-cap50_L1500_s{s}"
 ADAPTIVE = [("Adaptive share", SHARE_RUN, 0), ("Adaptive per kind", KIND_RUN, 1)]
-# Open Berlin: both stop tests (the z test stops at once there; see the docs)
-MEAN_RUNS = [("Adaptive share, mean test", "share-ratio-churnclock-cap50_L1500_s{s}", 0),
-             ("Adaptive per kind, mean test", "kind-ratio-churnclock-cap50_L1500_s{s}", 1)]
+# Open Berlin: the z test too (it stops at once there; see the docs)
+ZTEST_RUNS = [("Adaptive per kind, z test", "kind-ratio-churnclock-ztest-cap50_L1500_s{s}", 1)]
 # scenarios whose baseline lengths don't reach its limit: no limit is drawn
 UNCONVERGED = ("berlin1pct", "berlin10pct")
 KINDS = [("reroute", "reroute"), ("time", "time"), ("mode", "mode")]
@@ -832,9 +831,9 @@ def fig_scores(mode, scenario: str = "siouxfalls"):
         h = line(x, y, color=color(slot, mode), lw=0.9, zorder=3)
         end(x, float(_finals(pattern)["score"].mean()), color(slot, mode))
         handles[label] = h
-    adaptive = [(label + (", z test" if lim is None else ""), pattern, slot, "-") for label, pattern, slot in ADAPTIVE]
+    adaptive = [(label, pattern, slot, "-") for label, pattern, slot in ADAPTIVE]
     if lim is None:
-        adaptive += [(label, pattern, slot, (0, (3, 1.5))) for label, pattern, slot in MEAN_RUNS]
+        adaptive += [(label, pattern, slot, (0, (3, 1.5))) for label, pattern, slot in ZTEST_RUNS]
     for label, pattern, slot, ls in adaptive:
         for r in ids(pattern + tail):
             m = metrics(r)

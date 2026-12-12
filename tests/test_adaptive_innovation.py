@@ -570,10 +570,10 @@ def test_run_ids_name_their_stop_test():
     from experiments.adaptive_innovation.adaptive_runs import adaptive_params
 
     d = AdaptiveShareParams()
-    assert d.stop_test == "z" and d.per_kind and d.share_max == 0.5  # the defaults
-    assert adaptive_params("kind-ratio-churnclock-ztest-cap50", 1500) == AdaptiveShareParams(max_iterations=1500)
+    assert d.stop_test == "mean" and d.per_kind and d.share_max == 0.5  # the defaults
+    assert adaptive_params("kind-ratio-churnclock-cap50", 1500) == AdaptiveShareParams(max_iterations=1500)
     assert adaptive_params("share-ratio-churnclock-ztest", 1500).stop_test == "z"
-    # ids without ztest ran the mean test before z became the default, and still do
+    # ids without ztest run the mean test
     old = adaptive_params("kind-ratio-churnclock", 1500)
     assert old.stop_test == "mean" and old.share_max == 1.0
     with pytest.raises(ValueError):

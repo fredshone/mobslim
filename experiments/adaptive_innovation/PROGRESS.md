@@ -1605,3 +1605,40 @@ survey: 10.3 plus access/egress); bike share holds at 16% over the first
 iterations. The fast-bike runs are in `results_fastbike` (not results).
 Berlin 1% (seed 1) rerun from 12 Dec afternoon; the stop rule is judged
 on it (decided with Fred: rerun first, then decide).
+
+Results (seed 1; final score, higher is better):
+
+| run | iterations | score |
+|---|---|---|
+| baseline 250 + 100 | 350 | 113.39 |
+| baseline 500 + 100 | 600 | 116.74 |
+| baseline 1,000 + 100 | 1,100 | 118.55 |
+| fixed 10% | 500 | 112.73 |
+| anneal 30% -> 0 | 500 | 115.72 |
+| kind, mean test | 1,401 | 118.98 |
+| share, mean test | 1,500 | 119.72 |
+| kind, z test | 94 | 108.26 |
+
+* The noise is still ~1e-5 to 1e-4 with realistic bikes: a re-run's
+  score changes by 0.0004 on average (Sioux Falls 0.04). Capacity
+  factors 0.01 are read. So G/(G+N) ~ 1 and the share sits at the cap:
+  adaptive = 50% innovation on Berlin.
+* Mean test: neither run stops innovating; both hit the 1,400 cutoff
+  (cap 1,500 less 100 select reserve). Kind's select-only then ended
+  after 1 iteration (noise already at the floor), share's ran 100.
+* z test: stopped innovating at iteration 13 (se 0.49 against G 0.62 at
+  iteration 10: heavy-tailed early gains), worst score of all.
+* The baseline is still rising at 1,100: no limit, no saving measurable.
+  Memory: 3.4-4.4 GB per run.
+
+### Mean test is the default again (12 Dec)
+
+Decided with Fred: `stop_test="mean"` is `AdaptiveShareParams`' default.
+The z test stops when it can't tell gain from noise, so large standard
+errors stop it early (grid share: 75 its; Berlin: 13). The mean test
+costs Sioux Falls 9 iterations (kind 118 vs 109, same score) and the
+grid 44 (kind 163 vs 119, closer: 1.30 vs 1.40). Groups: `adopted` is
+now the mean test (`*-ratio-churnclock-cap50`), `ztest` the z test; the
+docs page and plots use the mean-test runs. Open: a brake for nearly
+deterministic scenarios (noise ~0), where adaptive never stops.
+Berlin 10% skipped for now (Fred).

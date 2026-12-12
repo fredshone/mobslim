@@ -13,12 +13,13 @@ then the share rule and the clock, then options (see
 * options: ``cap<p>`` (the share at most ``p``%), ``hold`` (the share
   holds while the noise falls), ``ztest`` (the margin ``N + z se``, and
   select-only ends once the noise is no longer significantly above its
-  floor; the policy's default, but runs without ``ztest`` in their id ran
-  the mean test, ``M = N``, and still do). Likewise ``cap50`` is the
+  floor; the policy's default from 11 to 12 Dec, until it stopped Open
+  Berlin at once; runs without ``ztest`` in their id ran the mean test,
+  ``M = N``, the default again). Likewise ``cap50`` is the
   policy's default; ids without a cap are uncapped.
 
-``share-ratio-churnclock-ztest-cap50`` is Adaptive share as on the docs
-page, ``kind-ratio-churnclock-ztest-cap50`` Adaptive per kind (the
+``share-ratio-churnclock-cap50`` is Adaptive share as on the docs
+page, ``kind-ratio-churnclock-cap50`` Adaptive per kind (the
 policy's defaults). Runs whose
 options were removed (``shareclock``: windows in innovations; ``beststop``,
 ``bestalways``: back to the best plan) and of earlier code (``aged-*``,

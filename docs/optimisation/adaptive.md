@@ -12,8 +12,8 @@ best plans, treated as if they were new. Then:
 
 * **The share innovating** is `gain / (gain + noise)`, at most a half, set
   per kind of innovation (reroute, activity times, mode) by default.
-* **Innovation stops** once the gain is no longer significantly above the
-  noise; select-only then runs until the noise has settled.
+* **Innovation stops** once the gain is no longer above the noise;
+  select-only then runs until the noise has settled.
 * **The network is loaded as the agents' best plans would load it**, not
   as the plans being tried do.
 
@@ -37,12 +37,12 @@ would. [How the comparison is made](#how-the-comparison-is-made).
 
 | Scenario | Agents | Adaptive per kind | Best naive method (1,000 iterations) | The baseline needs, for Adaptive per kind's score |
 |---|---|---|---|---|
-| Sioux Falls | 84,110 | **109 iterations, 0.20 below the limit** | 5% innovation: 0.30 below | 1,840 iterations: **94% saved** |
-| Multimodal grid | 3,000 | **119 iterations, 1.40 below the limit** | 30% annealed to 0: 1.00 below | 1,930 iterations: **94% saved** |
-| Open Berlin 1% | 52,263 | running | running | running |
+| Sioux Falls | 84,110 | **118 iterations, 0.20 below the limit** | 5% innovation: 0.30 below | 1,850 iterations: **94% saved** |
+| Multimodal grid | 3,000 | **163 iterations, 1.30 below the limit** | 30% annealed to 0: 1.00 below | 2,520 iterations: **94% saved** |
+| Open Berlin 1% | 52,263 | 1,401 iterations (**no stop**), 118.98 | 30% annealed to 0 (500 iterations): 115.72 | unknown: still rising at 1,100 (118.55) |
 
-Mean of 3 seeds. Scores are mean executed scores, in each scenario's own
-units.
+Mean of 3 seeds (Open Berlin: one). Scores are mean executed scores, in
+each scenario's own units.
 
 ### Sioux Falls
 
@@ -55,8 +55,8 @@ units.
 :alt: Sioux Falls: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
 ```
 
-* **Adaptive per kind gets within 0.20 of the limit in 109 iterations**;
-  the baseline needs 1,840. Adaptive share: 0.24 in 118 (91% saved).
+* **Adaptive per kind gets within 0.20 of the limit in 118 iterations**;
+  the baseline needs 1,850. Adaptive share: 0.22 in 140 (91% saved).
 * **No naive rate comes close.** The best, 5% innovation, ends 0.30 below
   the limit after 1,000 iterations: no better than the baseline over 1,000.
   Higher rates climb faster but end lower, losing 0.1-0.3 when innovation
@@ -64,15 +64,15 @@ units.
 * **Part of the saving is the load.** Against a baseline that also loads
   the network as the best plans would, Adaptive per kind saves 90%
   ([below](#loading-the-network-as-the-best-plans-would)).
-* **The price is the car share**, 3.0-3.6 points short when the adaptive
-  runs stop: cars are still returning. Their trips are 7% shorter than the
-  8,000-iteration runs'; the naive methods' are 21-58% longer.
+* **The price is the car share**, 2.3-2.6 points short when the adaptive
+  runs stop: cars are still returning. Their trips are 4-6% shorter than
+  the 8,000-iteration runs'; the naive methods' are 21-58% longer.
 
 | Run | Iterations | Score | Car share (points) | Trip duration | Car trip duration | Trip distance |
 |---|---|---|---|---|---|---|
 | 5% innovation (best naive) | 1,000 | -0.295 | -0.4 | +21% | +37% | -0.1% |
-| **Adaptive share** | **118** | **-0.240** | -3.6 | -7% | -33% | -0.3% |
-| **Adaptive per kind** | **109** | **-0.202** | -3.0 | -7% | -31% | -0.6% |
+| **Adaptive share** | **140** | **-0.223** | -2.6 | -4% | -22% | +0.0% |
+| **Adaptive per kind** | **118** | **-0.201** | -2.3 | -6% | -25% | -0.3% |
 
 Score and car share: differences from the baseline's limit; trip
 durations: relative to the 8,000-iteration runs; distance: relative to its
@@ -89,22 +89,66 @@ limit. Mean of 3 seeds.
 :alt: Multimodal grid: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
 ```
 
-* **Adaptive per kind saves as much: 94%.** It ends 1.40 below the limit
-  in 119 iterations; the baseline needs 1,930.
+* **Adaptive per kind saves as much: 94%.** It ends 1.30 below the limit
+  in 163 iterations; the baseline needs 2,520.
 * **But here high fixed rates do better**: 30% annealed to 0 ends 1.00
   below, and every naive method beats the baseline over its own length. On
   a small, lightly congested network plans hardly interfere, so more
   innovation keeps finding small gains; adaptive innovation stops when the
   gain per innovation reaches the noise, with gains left.
-* **With one share, the stop comes too early** (75 iterations, 1.95
-  below): on 3,000 agents gain and noise are measured too imprecisely
-  ([stopping](#stopping)).
+* **One share innovates longer here and ends closer**: 1.09 below the
+  limit, but in 401 iterations (251-591; 91% saved). Its gain hovers just
+  above the noise, so when it stops varies widely.
 * **The baseline converges very slowly**: 8,000 iterations still end 0.96
   below a limit that is a long extrapolation.
 
 ### Open Berlin
 
-Open Berlin v6.4, 1% and 10%, from its initial plans: running.
+Open Berlin v6.4 at 1% (52,263 agents), from its initial plans, with its
+own strategies, run as the baseline: innovation annealed from 31% to 0
+over 250, 500 and 1,000 iterations, then 100 select-only. The naive
+methods run for 500 iterations. One seed each.
+
+```{image} ../_static/showcase/adaptive_scores_berlin1pct_light.svg
+:class: only-light
+:alt: Open Berlin 1%: mean executed score over iterations on a log axis for the baseline annealed over 250, 500 and 1,000 iterations, 10% innovation, 30% annealed to 0, Adaptive share and Adaptive per kind, and Adaptive per kind with the z test
+```
+```{image} ../_static/showcase/adaptive_scores_berlin1pct_dark.svg
+:class: only-dark
+:alt: Open Berlin 1%: mean executed score over iterations on a log axis for the baseline annealed over 250, 500 and 1,000 iterations, 10% innovation, 30% annealed to 0, Adaptive share and Adaptive per kind, and Adaptive per kind with the z test
+```
+
+| Run | Iterations | Final score |
+|---|---|---|
+| Baseline, 250 + 100 | 350 | 113.39 |
+| Baseline, 500 + 100 | 600 | 116.74 |
+| Baseline, 1,000 + 100 | 1,100 | 118.55 |
+| 10% innovation | 500 | 112.73 |
+| 30% annealed to 0 | 500 | 115.72 |
+| **Adaptive per kind** | **1,401** | **118.98** |
+| **Adaptive share** | **1,500** | **119.72** |
+| Adaptive per kind, z test | 94 | 108.26 |
+
+* **Adaptive innovation doesn't stop on Berlin.** A plan run again scores
+  almost exactly the same (by about 0.0004 on average, against 0.04 on
+  Sioux Falls), so the noise is close to 0. The gain, still about 1e-4
+  per innovation after 1,000 iterations as new activity times keep finding
+  small improvements, stays above it, and the share stays at its cap: on
+  Berlin, adaptive innovation is 50% innovation. Both runs innovated until
+  the hard cap (1,400 iterations, keeping 100 for select-only).
+* **They end above the longest baseline**, 118.98 and 119.72 against
+  118.55, but in more iterations. The baseline is still rising at 1,100
+  iterations, so there is no limit to measure a saving against.
+* **The adaptive runs climb much faster at first**: 50% innovation with
+  the best plans' load passes 105 at iteration 22 (per kind; one share at
+  33), the baseline at 56-58. While half the agents run untried plans, their
+  executed score then sits near 115, below the baseline's.
+* **The z test stops at once** (iteration 13, 108.26: below every other
+  run): early gains vary so widely that the gain can't be told from the
+  noise ([stopping](#stopping)).
+* **Select-only is no check here either**: per kind ended after one
+  select-only iteration, as the noise was already at its floor; one share
+  ran the full 100.
 
 ## How the comparison is made
 
@@ -231,8 +275,10 @@ Sioux Falls:
 | Run | Iterations | Score below the limit | The baseline needs | Iterations saved |
 |---|---|---|---|---|
 | 5% innovation (best naive) | 1,000 | 0.295 | 960 | none: 4% more |
-| **Adaptive share** | **118** (114-123) | **0.240** | **1,360** | **91%** |
-| **Adaptive per kind** | **109** (97-117) | **0.202** | **1,840** | **94%** |
+| **Adaptive share** | **140** (127-149) | **0.223** | **1,540** | **91%** |
+| **Adaptive per kind** | **118** (103-127) | **0.201** | **1,850** | **94%** |
+| Adaptive share, z test | 118 (114-123) | 0.240 | 1,360 | 91% |
+| Adaptive per kind, z test | 109 (97-117) | 0.202 | 1,840 | 94% |
 
 Mean of 3 seeds. Below 600 iterations (the shortest baseline) the curve
 is extrapolated (dotted in the figure).
@@ -266,10 +312,10 @@ without the best plans' load; 3 seeds each.
 | 15% innovation | 1,000 | 1.02 | 6,000 | 83% |
 | 10% innovation | 1,000 | 1.10 | 4,590 | 78% |
 | 5% innovation | 1,000 | 1.34 | 2,250 | 56% |
-| **Adaptive per kind** | **119** (107-131) | **1.40** | **1,930** | **94%** |
-| Adaptive share | 75 (39-102) | 1.95 | 640 | 88% |
-| Adaptive per kind, comparing the means | 163 (128-194) | 1.30 | 2,520 | 94% |
-| Adaptive share, comparing the means | 401 (251-591) | 1.09 | 4,700 | 91% |
+| **Adaptive per kind** | **163** (128-194) | **1.30** | **2,520** | **94%** |
+| **Adaptive share** | **401** (251-591) | **1.09** | **4,700** | **91%** |
+| Adaptive per kind, z test | 119 (107-131) | 1.40 | 1,930 | 94% |
+| Adaptive share, z test | 75 (39-102) | 1.95 | 640 | 88% |
 
 Mean of 3 seeds.
 
@@ -298,10 +344,10 @@ to 100%, nobody re-runs their best plan, and gain and noise are no longer
 measured (on the grid, by iteration 12). On Sioux Falls the uncapped
 share was 50-65%, so the cap changes little there.
 
-Once the gain has been no longer significantly above the noise, with the
-noise no longer falling, for one plan change per agent, innovation stops;
-select-only iterations follow until the noise is no longer significantly
-above where it was when innovation stopped ([stopping](#stopping)).
+Once the gain has been no more than the noise, with the noise no longer
+falling, for one plan change per agent, innovation stops; select-only
+iterations follow until the noise is back where it was when innovation
+stopped ([stopping](#stopping)).
 
 ```python
 from mobslim.replanning.adaptive import AdaptiveShare, AdaptiveShareParams
@@ -322,13 +368,14 @@ Controller(scenario, strategies=policy, listeners=[policy],
 ```
 
 Adaptive share innovates hard: 35-43% of agents while the noise leads
-(iterations 2-14), then the cap, 50%, until it stops: the gain is then
-1.1-1.3 times the noise, an uncapped share of 53-57%. Its last innovating
-iterations are 37-48; it then runs select-only until iterations 113-122.
+(iterations 2-14), then the cap, 50%, until the gain falls to the noise.
+Its last innovating iterations are 48-54; it then runs select-only until
+iterations 126-148.
 
 **Is the rule what saves?** Not on its own. Adaptive share spends most of
-its run at the cap, and a share fixed at 50% with the same stops ends
-level with it: 0.234 below the limit in 125 iterations (91% saved). Fixed
+its run at the cap, and a share fixed at 50% ends level with it: with the
+z test's stops, 0.234 below the limit in 125 iterations (91% saved),
+against Adaptive share's 0.240 in 118. Fixed
 at 60%, it ends closer (0.210) but later (198 iterations, 88% saved). The
 stops find where to end; the rule's part is a high, safe rate without
 anything to tune, and, per kind, where to spend it. A rule consistent with
@@ -416,33 +463,35 @@ over later runs).
 ```
 
 * **The gain falls a hundredfold in 30 iterations** (0.38 to 0.004), and
-  then stays at about 1.1-1.5 times the noise, so the share is at its cap.
+  then stays at about 1-1.5 times the noise, so the share is at its cap.
 * **For the first 12-13 iterations the noise leads**: the placebos' gain is
   above the gain, but falling as fast, as the network settles. The gain
-  then leads, until it is no longer significantly above the noise. The
-  last innovating iterations are 37-48.
+  then leads, until it falls to the noise. The last innovating iterations
+  are 48-54.
 * **While innovating, the churn rate is the share**: nearly every plan change
   is an innovation.
 
 ### Stopping
 
-**Innovation stops** once the gain has been no longer significantly above
-the placebos' gain, with the placebos' gain no longer falling, for one
-plan change per agent. From then on, nothing is learned that couldn't have
-come from noise. The share drops straight to 0: select-only.
+**Innovation stops** once the gain has been no more than the placebos'
+gain, with the placebos' gain no longer falling, for one plan change per
+agent. From then on, nothing is learned that couldn't have come from
+noise. The share drops straight to 0: select-only.
 
-* **Significantly above**: the gain and the placebos' gain are weighted
-  means over thousands of tracked plans, and their weights give each a
-  standard error. The gain is significantly above the noise while it is
-  more than the noise plus 1.645 standard errors of their difference (one
-  sided, 5%). Comparing the means alone, innovation goes on while the gain
-  is above the noise by chance. Per kind, it stops innovating at the same
-  iterations (56-68), but select-only ends later (runs of 103-127
-  iterations, not 97-117), for the same score (0.201 below the limit). One
-  share stops later (48-54, not 37-48) and ends 0.223 below in 140
-  iterations: a little closer, later. On a small population the standard
-  errors are large, and the z test can stop too early
-  ([the grid](#multimodal-grid)).
+* **Why not a significance test?** The gain and the placebos' gain are
+  weighted means over thousands of tracked plans, and their weights give
+  each a standard error. A z test stops once the gain is no longer
+  significantly above the noise: no more than the noise plus 1.645
+  standard errors of their difference (one sided, 5%;
+  `stop_test="z"`). On Sioux Falls it ends a little sooner for the same
+  score (Adaptive per kind: 109 iterations, not 118, 0.202 below the
+  limit). But it stops when it *can't tell* the gain from the noise, not
+  when the gain is shown to be small, so wherever the standard errors are
+  large it stops too early. On the grid, with one share, at 75 iterations,
+  1.95 below the limit. On Open Berlin, where a few large mode switches
+  make early gains vary widely (a standard error of 0.49 against a gain of
+  0.62 at iteration 10), at iteration 13, below every other run
+  ([Open Berlin](#open-berlin)). Comparing the means is the default.
 * **One plan change per agent**: each iteration both hold, the churn rate
   is added to a count (about 0.5 when half the agents innovated), and
   innovation stops when the count reaches 1. If either fails, the count
@@ -456,8 +505,9 @@ come from noise. The share drops straight to 0: select-only.
   noise can lead. Without this condition (earlier code), innovation
   stopped at iteration 5, 0.88 below the limit.
 
-**Select-only stops** once the placebos' gain is no longer significantly
-above its value when innovation stopped (1.645 of its standard errors).
+**Select-only stops** once the placebos' gain is back to its value when
+innovation stopped (with the z test: no longer significantly above it, by
+1.645 of its standard errors).
 Select-only, the placebos measure settling as well as noise. Agents settle
 on their best plans, the network on them, and re-run best plans keep
 scoring higher. As settling fades, the placebos' gain returns towards the
@@ -475,11 +525,12 @@ floor that innovation was stopped at.
 * **When innovation stops, the placebos' gain jumps** to 6-8 times its
   value (per kind: 5-6 times): everyone returns to their best plans, and
   cars return to the roads.
-* **It is within its standard error of the floor 67-76 iterations
-  later** (per kind: 40-49), at 1.12-1.19 times it, by when the score has
-  levelled off. Waiting for it to be back at the floor exactly makes the
-  end fragile: with earlier code, a share fixed at 60% never got there in
-  two of three seeds, and ran to the cap.
+* **It is back at the floor 78-94 iterations later** (per kind: 46-59),
+  by when the score has levelled off. With the z test, select-only ends
+  sooner, within a standard error of the floor (67-76 iterations later;
+  per kind 40-49, at 1.12-1.19 times it). With earlier code, a share fixed
+  at 60% never got back to the floor in two of three seeds, and ran to the
+  cap; every run of the current code has.
 * **Alternatives were worse** (runs of earlier code):
   * Waiting a fixed 20 iterations with the gain no bigger than the noise
     (earlier code) stopped innovation at iterations 78-91, against 51-64
@@ -533,7 +584,7 @@ as for the pooled gain.
 ```
 
 * **Activity times pay most.** From iteration 20, a new activity-time
-  plan's gain is about 2.5-2.7 times a new route's or a new mode's. Time
+  plan's gain is about 2.5-2.8 times a new route's or a new mode's. Time
   gets 19-31% of agents, reroute and mode 7-15% each.
 * **New routes win most often**: 23-30% of them still beat the agent's
   best when innovation stops, new times 15-20%, new modes 3-4%.
@@ -542,8 +593,8 @@ as for the pooled gain.
   before the pooled gain stops innovation.
 * **It ends ahead of Adaptive share**: it innovates longer (last
   innovating iterations 56-68), but settles sooner in select-only, and the
-  runs end at iterations 96-116, 0.202 below the limit (one share: 0.240,
-  in 118 iterations).
+  runs end at iterations 102-126, 0.201 below the limit (one share: 0.223,
+  in 140 iterations).
 * **The weighting matters** (earlier code). Without it (`share_j = r_j / (1 + Σ r_k)`),
   three kinds that gain alike innovate as one with three times the gain.
   The share ran to 90-99%, the churn rate with it, so the gain's memory fell to
@@ -673,20 +724,24 @@ came in):
   at 8,000, and its own fit's limit is the same. Trip durations have no
   limit: they are measured against the longest runs. On the grid the
   limit is a long extrapolation.
-* **Adaptive per kind stops 0.20 below the limit** (one share: 0.24).
-  That matches the baseline over about 1,800 iterations; 10% innovation
+* **Adaptive per kind stops 0.20 below the limit** (one share: 0.22).
+  That matches the baseline over about 1,850 iterations; 10% innovation
   over 1,000 with the best plans' load gets closer (0.14 below).
   Its stop says "no gain beyond the noise", not "as good as it gets". It
   doesn't yet weigh what more iterations would buy against what they cost:
   on the grid, where many small gains remain, it stops far from the limit.
-* **The stop test needs measurable noise.** The z test's margin grows with
-  the standard errors: on 3,000 agents it stopped one share too early. And
-  where re-runs hardly change their scores, the noise is no floor at all.
+* **Adaptive innovation needs measurable noise.** Where a re-run barely
+  changes its score, as on Open Berlin 1%, the noise is close to 0: the
+  share sits at its cap and innovation never stops, so adaptive innovation
+  is just 50% innovation up to the hard cap. A brake for nearly
+  deterministic scenarios (say, stopping once the gain is a small part of
+  what it was early on) is not yet designed.
 * **The car share ends short**: cars are still returning when select-only
   ends. The load gets the number of drivers right but not where they
   travel, and select-only can't repair stale car plans. Rerouting stored
   plans before they are selected again may close the gap.
-* **Two scenarios, one mobsim in the runs** (Open Berlin under way):
+* **Three scenarios, one mobsim in the runs** (Open Berlin 10% not yet
+  run):
   QSim, AgentSim, PSim and HermesSim all take weights (DSim raises an error
   if given them).
 * **Choosing who innovates doesn't help yet.** Per agent and kind:
@@ -709,8 +764,9 @@ came in):
 ## Reproduce it
 
 ```
-uv run python -m experiments.adaptive_innovation.run batch baselines_nw baselines naive naive_nw load adopted meantest control excess_ztest
-uv run python -m experiments.adaptive_innovation.run batch baselines_nw_grid naive_nw_grid adopted_grid meantest_grid control_grid
+uv run python -m experiments.adaptive_innovation.run batch baselines_nw baselines naive naive_nw load adopted ztest control excess_ztest
+uv run python -m experiments.adaptive_innovation.run batch baselines_nw_grid naive_nw_grid adopted_grid ztest_grid control_grid
+uv run python -m experiments.adaptive_innovation.run batch berlin1pct --seeds 1
 uv run python -m experiments.adaptive_innovation.analysis report
 uv run python -m experiments.adaptive_innovation.plots
 ```
@@ -726,12 +782,12 @@ about 1 GB of memory). The grid's take minutes each. Run ids:
 * `fixed5_L1000`, `fixed10_L1000`, `fixed15_L1000` and `anneal0_L1000`:
   the naive methods. `_nw` is without the load. `_lunit`, `_ldistance` and
   `_lduration` are the load's rules, unit being the default.
-* `share-ratio-churnclock-ztest-cap50_L1500` and
-  `kind-ratio-churnclock-ztest-cap50_L1500`: Adaptive share and Adaptive
-  per kind, the share at most a half, capped at 1,500 iterations (group
-  `adopted`). They stop by themselves. `share-ratio-churnclock-cap50_L1500`
-  and `kind-ratio-churnclock-cap50_L1500`: comparing the means, without the
-  z test (`meantest`). `share-fixed50-churnclock-ztest_L1500` and
+* `share-ratio-churnclock-cap50_L1500` and
+  `kind-ratio-churnclock-cap50_L1500`: Adaptive share and Adaptive per
+  kind, the share at most a half, capped at 1,500 iterations (group
+  `adopted`). They stop by themselves. `share-ratio-churnclock-ztest-cap50_L1500`
+  and `kind-ratio-churnclock-ztest-cap50_L1500`: with the z test
+  (`ztest`). `share-fixed50-churnclock-ztest_L1500` and
   `share-fixed60-churnclock-ztest_L1500`: the share fixed at 50% and 60%
   (`control`). `share-excess10-churnclock-hold-ztest-cap50_L1500` and
   `kind-excess10-churnclock-hold-ztest-cap50_L1500`: the share
