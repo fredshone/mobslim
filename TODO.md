@@ -50,6 +50,8 @@ State at 13 Dec 2026. Detailed history: `experiments/adaptive_innovation/PROGRES
      buses and rail match it.
    - Then: `analysis report`, `plots`, and update every Sioux Falls number
      in the docs and this file.
+   - The original grid is now `griduncongested` (run ids, groups, result
+     directories and figures renamed, 13 Dec).
    - **Congested grid** (`gridcongested`, the user's request, 13 Dec): the
      grid with 5% road capacity, to stress the stop tests. The grid runs at
      free speed (car trips 10 m/s; twice the persons changes nothing), so

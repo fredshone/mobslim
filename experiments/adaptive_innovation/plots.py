@@ -790,7 +790,7 @@ def naive_sets(scenario: str = "siouxfalls"):
     return out
 
 
-SCENARIO_TITLES = {"siouxfalls": "Sioux Falls", "grid": "multimodal grid",
+SCENARIO_TITLES = {"siouxfalls": "Sioux Falls", "griduncongested": "uncongested multimodal grid",
                    "gridcongested": "congested multimodal grid",
                    "berlin1pct": "Open Berlin 1%", "berlin10pct": "Open Berlin 10%"}
 
@@ -868,7 +868,7 @@ def fig_scores(mode, scenario: str = "siouxfalls"):
 def main():
     report = json.loads((RESULTS / "report.json").read_text())
     for mode in ("light", "dark"):
-        for scenario in ("siouxfalls", "grid", "berlin1pct", "berlin10pct"):
+        for scenario in ("siouxfalls", "griduncongested", "gridcongested", "berlin1pct", "berlin10pct"):
             if baseline_runs(scenario=scenario):
                 fig_scores(mode, scenario)
         fig_baseline_lengths(mode)
@@ -876,7 +876,7 @@ def main():
         fig_naive_scores(mode)
         fig_naive_final(report, mode)
         fig_efficiency(mode)
-        fig_efficiency(mode, "grid")
+        fig_efficiency(mode, "griduncongested")
         fig_results_iterations(report, mode)
         fig_results_final(report, mode)
         fig_share(report, mode)

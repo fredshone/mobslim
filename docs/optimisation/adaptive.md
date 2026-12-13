@@ -80,11 +80,11 @@ limit. Mean of 3 seeds.
 
 ### Multimodal grid
 
-```{image} ../_static/showcase/adaptive_scores_grid_light.svg
+```{image} ../_static/showcase/adaptive_scores_griduncongested_light.svg
 :class: only-light
 :alt: Multimodal grid: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
 ```
-```{image} ../_static/showcase/adaptive_scores_grid_dark.svg
+```{image} ../_static/showcase/adaptive_scores_griduncongested_dark.svg
 :class: only-dark
 :alt: Multimodal grid: mean executed score over iterations on a log axis for the baseline annealed over 500 to 8,000 iterations, the four naive methods, and each seed of Adaptive share and Adaptive per kind, against the baseline's limit
 ```
@@ -256,11 +256,11 @@ without the best plans' load; 3 seeds each.
   0.04, is a long extrapolation, and every run ends 1 or more below it.
   The mode shares settle at once (car 69.8%).
 
-```{image} ../_static/showcase/adaptive_efficiency_grid_light.svg
+```{image} ../_static/showcase/adaptive_efficiency_griduncongested_light.svg
 :class: only-light
 :alt: On the grid, final score against the iterations each run took, on a log axis: the baseline's lengths with the fitted curve and its limit, and the best naive method, Adaptive share and Adaptive per kind as points
 ```
-```{image} ../_static/showcase/adaptive_efficiency_grid_dark.svg
+```{image} ../_static/showcase/adaptive_efficiency_griduncongested_dark.svg
 :class: only-dark
 :alt: On the grid, final score against the iterations each run took, on a log axis: the baseline's lengths with the fitted curve and its limit, and the best naive method, Adaptive share and Adaptive per kind as points
 ```
@@ -719,7 +719,7 @@ came in):
 
 ```
 uv run python -m experiments.adaptive_innovation.run batch baselines_nw baselines naive naive_nw load adopted ztest control excess_ztest
-uv run python -m experiments.adaptive_innovation.run batch baselines_nw_grid naive_nw_grid adopted_grid ztest_grid control_grid
+uv run python -m experiments.adaptive_innovation.run batch baselines_nw_griduncongested naive_nw_griduncongested adopted_griduncongested ztest_griduncongested control_griduncongested
 uv run python -m experiments.adaptive_innovation.run batch berlin1pct --seeds 1
 uv run python -m experiments.adaptive_innovation.analysis report
 uv run python -m experiments.adaptive_innovation.plots
@@ -747,7 +747,7 @@ about 1 GB of memory). The grid's take minutes each. Run ids:
   `kind-excess10-churnclock-hold-ztest-cap50_L1500`: the share
   `(gain - margin) / gain` (`excess_ztest`). Ids without `cap50` are
   uncapped (earlier runs).
-* `_grid`: the same run on the grid (groups with `_grid`); `_berlin1pct`
+* `_griduncongested`: the same run on the grid (groups with `_griduncongested`); `_berlin1pct`
   and `_berlin10pct` on Open Berlin (groups `berlin1pct`, `berlin10pct`;
   the scenario is prepared by `showcase/open_berlin.py`).
 * Other variants, and runs of earlier code (`aged-*`, whose code is in git
