@@ -64,10 +64,17 @@ R15_LENGTHS = (200, 300, 600, 1000, 2000)
 ANNEAL_LENGTHS = (500, 1000, 1500)  # 30% -> 4% geometric, then SELECT_TAIL select-only
 MODES = ("car", "pt", "walk")  # Sioux Falls's and the grid's
 # scenarios other than Sioux Falls, named by a run id's last part
-# (``fixed5_L1000_nw_s1_grid``): the multimodal grid (3,000 persons) and
+# (``fixed5_L1000_nw_s1_grid``): the multimodal grid (3,000 persons), the
+# same with 5% of its road capacity (``gridcongested``) and
 # Open Berlin v6.4's 1% and 10% samples from their initial plans
-SCENARIOS = ("grid", "berlin1pct", "berlin10pct")
+SCENARIOS = ("grid", "gridcongested", "berlin1pct", "berlin10pct")
 GRID_PERSONS = 3000
+# the grid's road capacity (flow and storage factors), per variant. The grid
+# runs at free speed (car trips 10 m/s; still so with twice the persons);
+# "gridcongested", to stress the stop tests, is like a 5% sample of 60,000
+# persons: car trips 5.6x their free-flow time at first (1,960 s against
+# 222 s) and about 5.6x after 130 iterations (1,240 s)
+GRID_CAPACITY = {"grid": 1.0, "gridcongested": 0.05}
 # adaptive methods: ids by their parts (see adaptive_runs); capped at ADAPTIVE_MAX.
 # Runs of removed options (shareclock, beststop, bestalways) are on disk only.
 ADAPTIVE_MAX = 1500
@@ -121,7 +128,8 @@ GROUPS["fixed"] = [r for g in ("reference", "refshort", "r15", "fast100", "annea
 # the grid: Sioux Falls's design (everyone loading the network: the
 # baseline and naive methods as MATSim would run them); <group>_grid
 GRID_GROUPS = ("baselines_nw", "naive_nw", "adopted", "ztest", "control", "highcap")
-GROUPS.update({f"{g}_grid": [f"{r}_grid" for r in GROUPS[g]] for g in GRID_GROUPS})
+GROUPS.update({f"{g}_{grid}": [f"{r}_{grid}" for r in GROUPS[g]]
+               for g in GRID_GROUPS for grid in GRID_CAPACITY})
 # Open Berlin 1%: the baseline (31% annealed linearly to 0, as Sioux Falls's)
 # over 250 to 1,000 iterations, 10% fixed and 30% -> 0 over Open Berlin's
 # 500 iterations, adaptive per kind with each stop test and one share
@@ -237,7 +245,7 @@ class Setup:
         # factors, stuck time, end time), as Sioux Falls's and Open Berlin's
         # MATSim runs use them; HermesSim's defaults on the grid (no config)
         self.mobsim = {}
-        if scenario == "grid":
+        if scenario in GRID_CAPACITY:
             from experiments.adaptive_innovation import grids
             from mobslim.scoring import CharyparNagelScorer
 
@@ -245,6 +253,9 @@ class Setup:
             self.base = grids.strategies((0.7, 0.01, 0.01, 0.01))
             self.modes = grids.MODES
             self.description = f"multimodal grid, {GRID_PERSONS:,} persons"
+            if (f := GRID_CAPACITY[scenario]) != 1:
+                self.mobsim = {"flow_capacity_factor": f, "storage_capacity_factor": f}
+                self.description += f", road capacity {f:g}"
 
             def make(**kw):
                 return Controller(grids.scenario("multimodal", seed=1, persons=GRID_PERSONS),

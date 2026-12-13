@@ -50,6 +50,17 @@ State at 13 Dec 2026. Detailed history: `experiments/adaptive_innovation/PROGRES
      buses and rail match it.
    - Then: `analysis report`, `plots`, and update every Sioux Falls number
      in the docs and this file.
+   - **Congested grid** (`gridcongested`, the user's request, 13 Dec): the
+     grid with 5% road capacity, to stress the stop tests. The grid runs at
+     free speed (car trips 10 m/s; twice the persons changes nothing), so
+     the user chose capacity 0.05 (like a 5% sample of 60,000) over more
+     persons: car trips 5.6x free flow (1,240 s against 222 s after 130
+     iterations). Probed: capacity 0.2 +7%, 0.1 +44%, 0.025 24x with
+     scores collapsing. A 10% demand grid was dropped (free flow anyway).
+     Running, logs in `results/batch_gridcongested.out`:
+     ```
+     uv run --no-sync python -m experiments.adaptive_innovation.run batch baselines_nw_gridcongested naive_nw_gridcongested adopted_gridcongested ztest_gridcongested control_gridcongested highcap_gridcongested --parallel 4
+     ```
 2. **Analyse Berlin** once the rerun is done, then report to the user before
    changing defaults or docs:
    - Is the noise still near 0 with congestion? Does the mean test stop by

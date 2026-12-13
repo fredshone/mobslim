@@ -791,6 +791,7 @@ def naive_sets(scenario: str = "siouxfalls"):
 
 
 SCENARIO_TITLES = {"siouxfalls": "Sioux Falls", "grid": "multimodal grid",
+                   "gridcongested": "congested multimodal grid",
                    "berlin1pct": "Open Berlin 1%", "berlin10pct": "Open Berlin 10%"}
 
 
