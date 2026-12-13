@@ -63,6 +63,28 @@ State at 13 Dec 2026. Detailed history: `experiments/adaptive_innovation/PROGRES
      ```
      uv run --no-sync python -m experiments.adaptive_innovation.run batch baselines_nw_gridcongested naive_nw_gridcongested adopted_gridcongested ztest_gridcongested control_gridcongested highcap_gridcongested --parallel 4
      ```
+   - **Finished 13 Dec, 18:07** (all 151 runs, no failures). Findings, not
+     yet in the docs; waiting on the user:
+     - Sioux Falls with its config's stuck 3,600 s gridlocks repeatedly:
+       83 of 90 runs have iterations after 50 with over 1,000 agents stuck
+       at the 30 h end (2.6% of iterations, scores down to -57), 50 of 90
+       in their last 10 iterations, so final scores fall in levels (19.8,
+       11.6, 4.6, ...) and every comparison is a gridlock lottery. With
+       the defaults (`results_defaultmobsim/`): none. Decision needed.
+     - Congested grid: every adaptive variant stops innovating at
+       iterations 14-26 (gain 0.12-0.2 under noise 0.23 at shares of
+       37-50%), ends 13.4-13.8 below the limit, worse than the 500-iteration
+       baseline (12.7); fixed 10-15% reach 9.3-9.7.
+     - Select-only rarely ends under congestion: it waits for the noise to
+       fall back to its value when innovation stopped, but the noise jumps
+       when innovation stops (1.4 on the congested grid) and decays slowly:
+       runs sit 700-1,500 iterations with flat scores. Berlin: 4 of 5
+       adaptive runs stopped innovating at 123-172, then ran to the 1,500
+       cap; only per kind with the mean test ended (180, 7.05 below the
+       limit, the baseline needs 607: 70% saved).
+     - Berlin's noise with congestion: 0.015-0.025 while innovating (gain
+       0.025-0.055), small but not zero. The z test stopped innovating at
+       123, not at once.
 2. **Analyse Berlin** once the rerun is done, then report to the user before
    changing defaults or docs:
    - Is the noise still near 0 with congestion? Does the mean test stop by
