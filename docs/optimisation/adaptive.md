@@ -37,12 +37,26 @@ would. [How the comparison is made](#how-the-comparison-is-made).
 
 | Scenario | Agents | Adaptive per kind | Best naive method (1,000 iterations) | The baseline needs, for Adaptive per kind's score |
 |---|---|---|---|---|
-| Sioux Falls | 84,110 | **118 iterations, 0.20 below the limit** | 5% innovation: 0.30 below | 1,850 iterations: **94% saved** |
-| Multimodal grid | 3,000 | **163 iterations, 1.30 below the limit** | 30% annealed to 0: 1.00 below | 2,520 iterations: **94% saved** |
-| Open Berlin 1% | 52,263 | being rerun | being rerun | being rerun |
+| Sioux Falls (HermesSim's stuck time) | 84,110 | **118 iterations, 0.20 below the limit** | 5% innovation: 0.30 below | 1,850 iterations: **94% saved** |
+| Uncongested grid | 3,000 | **163 iterations, 1.30 below the limit** | 30% annealed to 0: 1.00 below | 2,520 iterations: **94% saved** |
+| Congested grid | 3,000 | 1,341 iterations (innovation stops at 15-19), 13.56 below the limit | 15% innovation: 9.31 below | about 410 iterations: none saved |
+| Open Berlin 1% (one seed) | 52,263 | **180 iterations, 7.05 below the limit** | 30% annealed to 0 over 500: 7.87 below | 607 iterations: **70% saved** |
 
-Mean of 3 seeds. Scores are mean executed scores, in
+Mean of 3 seeds unless stated. Scores are mean executed scores, in
 each scenario's own units.
+
+```{note}
+**These results are a snapshot of work in progress (13 Dec 2026).**
+
+* The Sioux Falls runs used HermesSim's defaults (stuck time 10 s, no end
+  time), not the config's 3,600 s and 30 h. Rerun with the config's
+  values, Sioux Falls gridlocks repeatedly
+  ([below](#sioux-falls-with-its-config-s-stuck-time)), so those runs
+  can't be compared yet. The uncongested grid has no MATSim config and
+  uses HermesSim's defaults; Open Berlin uses its config's values.
+* The congested grid and Open Berlin show the stop rules failing under
+  congestion ([below](#stopping-under-congestion)).
+```
 
 ### Sioux Falls
 
@@ -78,7 +92,10 @@ Score and car share: differences from the baseline's limit; trip
 durations: relative to the 8,000-iteration runs; distance: relative to its
 limit. Mean of 3 seeds.
 
-### Multimodal grid
+### Uncongested grid
+
+The multimodal grid (`griduncongested`): its cars drive at free speed
+(10 m/s), and twice the persons still would.
 
 ```{image} ../_static/showcase/adaptive_scores_griduncongested_light.svg
 :class: only-light
@@ -93,7 +110,7 @@ limit. Mean of 3 seeds.
   in 163 iterations; the baseline needs 2,520.
 * **But here high fixed rates do better**: 30% annealed to 0 ends 1.00
   below, and every naive method beats the baseline over its own length. On
-  a small, lightly congested network plans hardly interfere, so more
+  a small, uncongested network plans hardly interfere, so more
   innovation keeps finding small gains; adaptive innovation stops when the
   gain per innovation reaches the noise, with gains left.
 * **One share innovates longer here and ends closer**: 1.09 below the
@@ -102,12 +119,90 @@ limit. Mean of 3 seeds.
 * **The baseline converges very slowly**: 8,000 iterations still end 0.96
   below a limit that is a long extrapolation.
 
+### Congested grid
+
+The same grid with 5% of its road capacity (`gridcongested`), like a 5%
+sample of 60,000 persons, built to stress the stop rules. Car trips take
+5.6 times their free-flow time at first, and the buses drive in the same
+traffic. Its limit is a long extrapolation: the baseline still rises at
+8,000 iterations (133.2, against a limit of 142.2).
+
+| Run | Iterations | Innovation stops | Below the limit |
+|---|---|---|---|
+| Baseline, 500 iterations | 600 | 500 | 12.7 |
+| Baseline, 8,000 iterations | 8,100 | 8,000 | 8.9 |
+| 15% innovation (best naive) | 1,000 | 900 | 9.31 |
+| 30% annealed to 0 | 1,000 | 900 | 9.32 |
+| Adaptive per kind | 1,341 (1,094-1,500) | 15-19 | 13.56 |
+| Adaptive share | 1,058 (667-1,500) | 14-17 | 13.70 |
+| Adaptive per kind, z test | 1,143 (740-1,500) | 15-19 | 13.57 |
+| Adaptive per kind, 90% ceiling with rerun memory | 1,361 (1,198-1,500) | 16-26 | 13.39 |
+
+Mean of 3 seeds.
+
+* **Every adaptive variant stops innovating at iterations 14-26**, and
+  ends further below the limit than the 500-iteration baseline. With
+  37-50% of agents innovating at once in heavy traffic, the gain (0.12-0.2)
+  falls under the noise (0.23) within 15 iterations.
+* **Select-only then barely ends** (see [below](#stopping-under-congestion)):
+  the runs go on for 700-1,500 iterations with flat scores.
+* Fixed rates of 10-15% do far better: 9.3-9.7 below the limit.
+
 ### Open Berlin
 
-Open Berlin v6.4 at 1% (52,263 agents), from its initial plans: being
-rerun. The first runs left the road network at full capacity (the
-config's flow and storage capacity factors of 0.01 didn't reach the
-mobsim), so 1% of Berlin's demand drove on uncongested roads.
+Open Berlin v6.4 at 1% (52,263 agents), from its initial plans, with the
+config's mobsim settings (flow and storage capacity 0.01, stuck time 30 s,
+end time 36 h). One seed. Its limit is fitted to three baselines (250,
+500 and 1,000 iterations), so it is rough.
+
+| Run | Iterations | Innovation stops | Below the limit | The baseline needs | Run time |
+|---|---|---|---|---|---|
+| Baseline, 250 iterations | 350 | 250 | 9.34 | | |
+| Baseline, 500 iterations | 600 | 500 | 7.08 | | |
+| Baseline, 1,000 iterations | 1,100 | 1,000 | 5.37 | | |
+| 10% innovation, 500 iterations | 500 | 400 | 9.21 | 359 | 70 min |
+| 30% annealed to 0, 500 iterations | 500 | 400 | 7.87 | 483 | 76 min |
+| **Adaptive per kind** | **180** | **173** | **7.05** | **607 (70% saved)** | **35 min** |
+| Adaptive share | 1,500 | 171 | 6.88 | 638 | 181 min |
+| Adaptive per kind, z test | 1,500 | 123 | 7.14 | 589 | 183 min |
+| Adaptive per kind, 90% ceiling | 1,500 | 138 | 6.31 | 768 | 77 min |
+| Adaptive per kind, 90% ceiling with rerun memory | 1,500 | 142 | 6.27 | 779 | 118 min |
+
+* **Adaptive per kind saves 70%**: 180 iterations for the score the
+  baseline reaches in 607.
+* **The other adaptive runs stop innovating at 123-171 iterations, as
+  they should, but select-only never ends**: they run to the cap of 1,500
+  ([below](#stopping-under-congestion)). Stopped promptly, they would
+  have saved as much.
+* **The noise is small but measurable**: 0.015-0.025 while innovating,
+  against gains of 0.025-0.055. The z test no longer stops at once.
+* The first Berlin runs (before 13 Dec) left the road network at full
+  capacity: the config's capacity factors didn't reach the mobsim.
+
+### Sioux Falls with its config's stuck time
+
+MATSim's Sioux Falls config sets a stuck time of 3,600 s and an end time
+of 30 h; the results above used HermesSim's defaults (10 s, no end time).
+Rerun with the config's values (90 runs, 3 seeds), Sioux Falls gridlocks
+again and again:
+
+* The initial plans gridlock: 75,497 agents are still on the road at
+  30 h in iteration 0 (score -140, against +18 with a 10 s stuck time).
+  That clears by about iteration 100.
+* Later, gridlocks come back at random: 83 of 90 runs have iterations
+  after the 50th with over 1,000 agents stuck at the end (up to 40,000;
+  scores down to -65), 2.6% of all such iterations, even in select-only.
+  None of the runs with a 10 s stuck time has any.
+* 50 of the 90 runs have a gridlocked iteration among their last 10,
+  which the final score is measured over, so final scores fall in levels
+  (about 19.8, 11.6, 4.6) by luck: the 1,000-iteration baseline ends at
+  13.9 on one seed and 19.9 on the others.
+
+The inputs match MATSim's (all 84,110 agents, capacity factors 1, the
+network's 1 h capacity period and lanes, buses of one car unit, no
+counts). Whether MATSim's QSim gridlocks too, or this comes from
+HermesSim's junction rules, is not yet known: next, the same plans go
+through mobslim's QSim.
 
 ## How the comparison is made
 
@@ -245,7 +340,7 @@ is extrapolated (dotted in the figure).
 ### The grid
 
 The same comparison on MobSlim's multimodal grid (`grids.scenario`): 3,000
-agents choosing car, pt or walk on a small, lightly congested network,
+agents choosing car, pt or walk on a small, uncongested network,
 with Sioux Falls's strategies and weights (4% innovation). The baseline is
 annealed over 500 to 8,000 iterations; the naive methods run for 1,000
 without the best plans' load; 3 seeds each.
@@ -695,7 +790,23 @@ came in):
   ends. The load gets the number of drivers right but not where they
   travel, and select-only can't repair stale car plans. Rerouting stored
   plans before they are selected again may close the gap.
-* **Two scenarios, one mobsim in the runs** (Open Berlin being rerun):
+* **The stops fail under congestion.** <a id="stopping-under-congestion"></a>
+  Two problems, seen on the congested grid and Open Berlin:
+  * *Innovation stops too early when many agents innovate at once.* On the
+    congested grid every adaptive variant stops at iterations 14-26: at a
+    share of 37-50%, innovators' plans interfere and the measured gain
+    drops under the noise, though a 10-15% rate goes on to gain far more.
+  * *Select-only waits for a noise that doesn't come back.* It ends once
+    the noise is back to its value when innovation stopped. But stopping
+    innovation shifts the traffic, so the noise jumps (to 1.4 on the
+    congested grid) and decays slowly, and the runs sit in select-only for
+    700-1,500 iterations with flat scores. On Open Berlin 4 of 5 adaptive
+    runs ran to the cap this way.
+  Better stop rules are next.
+* **Sioux Falls with its config's stuck time gridlocks**
+  ([above](#sioux-falls-with-its-config-s-stuck-time)): QSim or HermesSim
+  is still to be decided.
+* **Three scenarios, one mobsim in the runs**:
   QSim, AgentSim, PSim and HermesSim all take weights (DSim raises an error
   if given them).
 * **Choosing who innovates doesn't help yet.** Per agent and kind:
@@ -720,13 +831,17 @@ came in):
 ```
 uv run python -m experiments.adaptive_innovation.run batch baselines_nw baselines naive naive_nw load adopted ztest control excess_ztest
 uv run python -m experiments.adaptive_innovation.run batch baselines_nw_griduncongested naive_nw_griduncongested adopted_griduncongested ztest_griduncongested control_griduncongested
-uv run python -m experiments.adaptive_innovation.run batch berlin1pct --seeds 1
+uv run python -m experiments.adaptive_innovation.run batch baselines_nw_gridcongested naive_nw_gridcongested adopted_gridcongested ztest_gridcongested control_gridcongested highcap_gridcongested
+uv run python -m experiments.adaptive_innovation.run batch berlin1pct highcap_berlin1pct --seeds 1
 uv run python -m experiments.adaptive_innovation.analysis report
 uv run python -m experiments.adaptive_innovation.plots
 ```
 
 `MOBSLIM_SIOUXFALLS` must point at MATSim's
-`examples/scenarios/siouxfalls-2014`. Sioux Falls's 84 runs take about 30
+`examples/scenarios/siouxfalls-2014`. The runs use each config's mobsim
+settings (capacity factors, stuck time, end time); the Sioux Falls results
+above came from HermesSim's defaults (stuck time 10 s, no end time),
+before commit `476f553`. Sioux Falls's 84 runs take about 30
 run-hours: about 12 hours on a 32-thread desktop, 8 at a time (each needs
 about 1 GB of memory). The grid's take minutes each. Run ids:
 
@@ -747,7 +862,8 @@ about 1 GB of memory). The grid's take minutes each. Run ids:
   `kind-excess10-churnclock-hold-ztest-cap50_L1500`: the share
   `(gain - margin) / gain` (`excess_ztest`). Ids without `cap50` are
   uncapped (earlier runs).
-* `_griduncongested`: the same run on the grid (groups with `_griduncongested`); `_berlin1pct`
+* `_griduncongested`: the same run on the grid (groups with `_griduncongested`);
+  `_gridcongested` on the grid at 5% road capacity; `_berlin1pct`
   and `_berlin10pct` on Open Berlin (groups `berlin1pct`, `berlin10pct`;
   the scenario is prepared by `showcase/open_berlin.py`).
 * Other variants, and runs of earlier code (`aged-*`, whose code is in git
