@@ -1,6 +1,6 @@
 # TODO: adaptive innovation (branch `adaptive-innovation`)
 
-State at 12 Dec 2026, evening. Detailed history: `experiments/adaptive_innovation/PROGRESS.md`
+State at 13 Dec 2026. Detailed history: `experiments/adaptive_innovation/PROGRESS.md`
 (latest sections at the end). The docs page is `docs/optimisation/adaptive.md`.
 
 ## Where things stand
@@ -28,22 +28,28 @@ State at 12 Dec 2026, evening. Detailed history: `experiments/adaptive_innovatio
 
 ## Next
 
-1. **Rerun Berlin 1%** with the capacity fix (one seed, as decided). It was
-   started and then stopped at the user's request; no partial runs are left.
+1. **Reruns with each config's mobsim params** (13 Dec, the user's decision:
+   the same rule for Sioux Falls and Berlin). `Setup.mobsim` now passes
+   the config's qsim capacity factors, stuck time and end time to HermesSim
+   (Sioux Falls: capacity 1, stuck 3,601 s, end 30 h; Open Berlin 1%: 0.01,
+   31 s, 36 h; the grid keeps HermesSim's defaults). Every Sioux Falls
+   number above came from the defaults (stuck 10 s, no end time): the old
+   runs are in `results_defaultmobsim/` (git-ignored). Running, detached,
+   logs in `results/batch_*.out`:
    ```
-   uv run --no-sync python -m experiments.adaptive_innovation.run batch berlin1pct highcap_berlin1pct --seeds 1 --parallel 4
+   uv run --no-sync python -m experiments.adaptive_innovation.run batch berlin1pct highcap_berlin1pct --seeds 1 --parallel 3
+   uv run --no-sync python -m experiments.adaptive_innovation.run batch baselines_nw baselines naive naive_nw load adopted ztest control excess_ztest highcap --parallel 6
    ```
-   That's 10 runs: baselines L350/L600/L1100 `_nw`, per kind with the z test,
-   per kind and one share with the mean test, fixed 10% and 30%→0 over 500
-   (`_nw`), and the two `highcap` runs. Each run takes about 4–4.5 GB of
-   memory. Without congestion they took 0.5–3 h each; with congestion
-   timings are unknown.
-   - Open question: HermesSim keeps its defaults (stuck 10 s, no end time),
-     as for Sioux Falls. Open Berlin's config has stuck 30 s and end 36 h.
-     Decide whether Berlin should use those.
-   - Transit vehicles keep full capacity (bus 150, rail 200) with 1% of the
-     riders, so there is no crowding. PT runs on pt-only links, so the road
-     factors don't affect it. Check what MATSim's Open Berlin does.
+   `batch` skips finished runs, so rerun the same lines after a crash.
+   - Sioux Falls with its config gridlocks at first: iteration 0 of
+     `baseline_L600_nw` left 75,497 agents stuck at the 30 h end (score
+     -140 against +18); cleared by iteration 100, final 19.84 (19.90 with
+     the defaults), 218 s against 405 s.
+   - Transit: Open Berlin's run class scales only road flow and storage
+     (and counts) with the sample, never transit vehicles, so full-capacity
+     buses and rail match it.
+   - Then: `analysis report`, `plots`, and update every Sioux Falls number
+     in the docs and this file.
 2. **Analyse Berlin** once the rerun is done, then report to the user before
    changing defaults or docs:
    - Is the noise still near 0 with congestion? Does the mean test stop by

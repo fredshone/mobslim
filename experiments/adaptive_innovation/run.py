@@ -233,9 +233,10 @@ class Setup:
         from mobslim import Controller
 
         self.name = scenario
-        # the mobsim's capacity factors: the scenario's sample size (its
-        # config's qsim ones; 1 on the grid). HermesSim's defaults otherwise.
-        self.capacity = {}
+        # the mobsim's params: the scenario's config's qsim ones (capacity
+        # factors, stuck time, end time), as Sioux Falls's and Open Berlin's
+        # MATSim runs use them; HermesSim's defaults on the grid (no config)
+        self.mobsim = {}
         if scenario == "grid":
             from experiments.adaptive_innovation import grids
             from mobslim.scoring import CharyparNagelScorer
@@ -256,8 +257,8 @@ class Setup:
             from mobslim.config.matsim import mobsim_params
 
             qsim = mobsim_params(cfg)[0]
-            self.capacity = {k: qsim[k] for k in ("flow_capacity_factor", "storage_capacity_factor")
-                             if k in qsim}
+            self.mobsim = {k: qsim[k] for k in ("flow_capacity_factor", "storage_capacity_factor",
+                                                "stuck_time", "end_time") if k in qsim}
 
             def make(**kw):
                 return Controller.from_matsim_config(cfg, **kw)
@@ -317,7 +318,8 @@ def build(spec: dict, out: Path):
     base = setup.base
     policy = None
     config = {"scenario": setup.description, "modes": list(setup.modes),
-              "mobsim": "HermesSim (defaults: stuck 10 s, no end time)", "mobsim_capacity": setup.capacity}
+              "mobsim": "HermesSim (the config's qsim params; defaults for the rest)",
+              "mobsim_params": setup.mobsim}
     if method.startswith("fixed") and spec["scenario"].startswith("berlin"):
         # as below, as a share policy, which can leave freight select-only
         from experiments.adaptive_innovation.adaptive_runs import AnnealedShare
@@ -397,7 +399,7 @@ def build(spec: dict, out: Path):
     if weighted == "c":
         weights = UntilIteration(weights, iterations - SELECT_TAIL, policy)
         listeners.append(weights)
-    controller = setup.make(mobsim=HermesSim(HermesSimParams(**setup.capacity), weights=weights), strategies=manager,
+    controller = setup.make(mobsim=HermesSim(HermesSimParams(**setup.mobsim), weights=weights), strategies=manager,
                             params=ControllerParams(iterations=iterations, seed=seed),
                             listeners=listeners)
     mask = setup.select_only(controller)
