@@ -17,12 +17,18 @@ then the share rule and the clock, then options (see
   early where gains vary widely; runs without ``ztest`` in their id ran the mean test,
   ``M = N``, the default again), ``rerunmemory`` (tracked plans
   remembered for at least the wait to be run again: for shares above
-  1/2). Likewise ``cap50`` is the
-  policy's default; ids without a cap are uncapped.
+  1/2), ``settled`` (select-only ends at the first of the churn cap,
+  the score and the noise both settled, and the iteration cap, 10% of it
+  kept for select-only: the policy's default since 14 Dec; until 15 Dec
+  the score or the noise alone ended it, and the runs that ended so are in
+  ``results_settledeither/``). Likewise
+  ``cap50`` is the policy's default; ids without a cap are uncapped, and
+  ids without ``settled`` end select-only once the noise is back to its
+  floor, with 100 iterations kept for select-only (the first runs' rule).
 
-``share-ratio-churnclock-cap50`` is Adaptive share as on the docs
-page, ``kind-ratio-churnclock-cap50`` Adaptive per kind (the
-policy's defaults). Runs whose
+``share-ratio-churnclock-cap50-settled`` is Adaptive share,
+``kind-ratio-churnclock-cap50-settled`` Adaptive per kind (the policy's
+defaults). Runs whose
 options were removed (``shareclock``: windows in innovations; ``beststop``,
 ``bestalways``: back to the best plan) and of earlier code (``aged-*``,
 ``vshare``, ...) are on disk only (see PROGRESS.md); the code before 11 Dec
@@ -54,7 +60,7 @@ def adaptive_params(method: str, max_iterations: int) -> AdaptiveShareParams:
         raise ValueError(f"not an adaptive method: {method!r}")
     # ids name what differs from the first runs' defaults: the mean test, no cap
     kw: dict = {"per_kind": scope == "kind", "max_iterations": max_iterations, "stop_test": "mean",
-                "share_max": 1.0}
+                "share_max": 1.0, "select_end": "floor", "select_share": 100 / max_iterations}
     for t in tokens:
         if t == "ratio":
             kw["share_rule"] = "ratio"
@@ -72,6 +78,8 @@ def adaptive_params(method: str, max_iterations: int) -> AdaptiveShareParams:
             kw["stop_test"] = "z"
         elif t == "rerunmemory":
             kw["memory"] = "rerun"
+        elif t == "settled":
+            kw["select_end"], kw["select_share"] = "settled", AdaptiveShareParams.select_share
         elif t in REMOVED:
             raise ValueError(f"{method!r}: {t!r} was removed (its runs are on disk only)")
         else:

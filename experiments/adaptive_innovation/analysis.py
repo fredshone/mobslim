@@ -244,12 +244,13 @@ def report() -> dict:
         c = config(p.name)
         m = metrics(p.name)
         v.update({"iterations": int(len(m)), "stopped_at": c.get("stopped_at"),
+                  "stop_reason": summary(p.name).get("stop", {}).get("stop_reason"),
                   "wall_s": c.get("wall_s"), "method": c.get("method")})
         rows.append(v)
     out = {"runs": rows}
     (RESULTS / "report.json").write_text(json.dumps(out, indent=1, default=float), encoding="utf-8")
     frame = pd.DataFrame([{k: r.get(k) for k in ("run", "iterations", "score", "share_car", "trip_time",
-                                                 "trip_dist", "d_score", "d_trip_time")} for r in rows])
+                                                 "trip_dist", "d_score", "d_trip_time", "stop_reason")} for r in rows])
     print(frame.round(4).to_string(index=False))
     return out
 
@@ -277,7 +278,8 @@ def compare(methods, length: int = 1500, scenario: str = "siouxfalls", nw: bool 
             innovating = m[m["share"] > 0]
             vals.append({"iterations": len(m), "stop": int(innovating["iteration"].max()),
                          "score": v["score"], "car": v["share_car"], "trip": v["trip_time"],
-                         "car_trip": v["trip_time_car"], "minutes": m["iteration_s"].sum() / 60})
+                         "car_trip": v["trip_time_car"], "minutes": m["iteration_s"].sum() / 60,
+                         "reason": summary(r).get("stop", {}).get("stop_reason") or "-"})
         f = pd.DataFrame(vals)
         score = f["score"].mean()
         need = baseline_equivalent(score, scenario=scenario)
@@ -294,7 +296,8 @@ def compare(methods, length: int = 1500, scenario: str = "siouxfalls", nw: bool 
                      "car_pts": round(100 * (f["car"].mean() - lim["share_car"]["value"]), 1),
                      "trip": f"{f['trip'].mean() / lim['trip_time']['value'] - 1:+.0%}",
                      "car_trip": f"{f['car_trip'].mean() / lim['trip_time_car']['value'] - 1:+.0%}",
-                     "minutes": round(f["minutes"].mean(), 1)})
+                     "minutes": round(f["minutes"].mean(), 1),
+                     "end": "/".join(f["reason"])})
     out = pd.DataFrame(rows)
     print(out.to_string(index=False))
     return out

@@ -9,7 +9,7 @@ iteration so more of the population innovates each iteration.
 * **[Performance](performance.md)**: weaving on Open Berlin at 1%, against wall-clock time.
 * **[Details](details.md)**: what to know when using weaving.
 * **[Adaptive innovation](adaptive.md)**: replanning that sets its own
-  innovation share and decides when to stop, on Sioux Falls, a multimodal
+  innovation share and decides when to stop, on Open Kelheim at 25%, a multimodal
   grid with and without congestion, and Open Berlin at 1%.
 
 ```{toctree}

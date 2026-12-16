@@ -67,7 +67,8 @@ MODES = ("car", "pt", "walk")  # Sioux Falls's and the grid's
 # (``fixed5_L1000_nw_s1_griduncongested``): the multimodal grid (3,000
 # persons, free speed: ``griduncongested``), the same with 5% of its road
 # capacity (``gridcongested``) and Open Berlin v6.4's 1% and 10% samples from their initial plans
-SCENARIOS = ("griduncongested", "gridcongested", "berlin1pct", "berlin10pct")
+SCENARIOS = ("griduncongested", "gridcongested", "berlin1pct", "berlin10pct",
+             "kelheim1pct", "kelheim25pct")
 GRID_PERSONS = 3000
 # the grid's road capacity (flow and storage factors), per variant. The grid
 # runs at free speed (car trips 10 m/s; still so with twice the persons);
@@ -140,6 +141,23 @@ GROUPS["berlin1pct"] = (
     + [f"{m}_L{ADAPTIVE_MAX}_s{s}_berlin1pct" for m in BERLIN_ADAPTIVE for s in SEEDS]
     + [f"{m}_L500_nw_s{s}_berlin1pct" for m in ("fixed10", "anneal0") for s in SEEDS])
 GROUPS["highcap_berlin1pct"] = [f"{m}_L{ADAPTIVE_MAX}_s1_berlin1pct" for m in ADAPTIVE_GROUPS["highcap"]]
+# Open Kelheim 25% (its calibrated sample, from its input plans): Open
+# Berlin 1%'s design with every naive method and 3 seeds: the baseline (its
+# config's 26% innovation annealed linearly to 0) over 250 to 1,000
+# iterations, 5/10/15% fixed and 30% -> 0 over 500, adaptive as on Berlin
+GROUPS["kelheim25pct"] = (
+    [f"baseline_L{n + SELECT_TAIL}_nw_s{s}_kelheim25pct" for n in (1000, 500, 250) for s in SEEDS]
+    # 2,000 iterations: two seeds (the third stopped: the curve is interpolated below it)
+    + [f"baseline_L{2000 + SELECT_TAIL}_nw_s{s}_kelheim25pct" for s in (1, 3)]
+    + [f"{m}_L{ADAPTIVE_MAX}_s{s}_kelheim25pct" for m in BERLIN_ADAPTIVE for s in SEEDS]
+    + [f"{m}_L500_nw_s{s}_kelheim25pct" for m in [f"fixed{p}" for p in FIXED_SHARES] + ["anneal0"]
+       for s in SEEDS])
+# select-only ending at the first of the churn cap, the score or the noise
+# settled, and the iteration cap (14 Dec): Adaptive per kind and share
+SETTLED_ADAPTIVE = ("kind-ratio-churnclock-cap50-settled", "share-ratio-churnclock-cap50-settled")
+for _scenario in ("kelheim25pct", "berlin1pct", "gridcongested", "griduncongested"):
+    GROUPS[f"settled_{_scenario}"] = [f"{m}_L{ADAPTIVE_MAX}_s{s}_{_scenario}" for m in SETTLED_ADAPTIVE
+                                      for s in SEEDS]
 # Open Berlin 10%: the baseline over 500 iterations and adaptive per kind, one seed
 GROUPS["berlin10pct"] = [f"baseline_L{500 + SELECT_TAIL}_nw_s1_berlin10pct",
                          f"kind-ratio-churnclock-ztest-cap50_L{ADAPTIVE_MAX}_s1_berlin10pct",
@@ -185,12 +203,21 @@ def siouxfalls_config():
 
 
 def published_strategies(cfg):
-    """The Sioux Falls config's strategies, as MATSim builds them."""
+    """The config's strategies, as MATSim builds them, except that
+    SubtourModeChoice skips subtours mixing a chain-based mode with another
+    (``on_mixed="skip"``) where MATSim's betweenAllAndFewerConstraints would
+    raise: a few initial plans have them (28 persons in Berlin 1%, 11 in
+    Kelheim 25%, with our coordinate locations)."""
     from mobslim.config.matsim import strategy_manager
+    from mobslim.replanning import SubtourModeChoice
 
     manager, unsupported = strategy_manager(cfg)
     if unsupported:
         raise RuntimeError(f"unsupported replanning params: {unsupported}")
+    for _, strategy in manager.strategies:
+        for module in getattr(strategy, "modules", ()):
+            if isinstance(module, SubtourModeChoice):
+                module.on_mixed = "skip"
     return manager
 
 
@@ -204,12 +231,90 @@ BERLIN_STRATEGIES = (("ChangeExpBeta", 1.0), ("ReRoute", 0.15), ("TimeAllocation
 BERLIN_ANNEAL = {"start": 0.45, "end": 0.01, "half": 0.5, "shape": 0.01, "length": 500, "off": 0.9}
 
 
+def kelheim_config(sample: str):
+    """Open Kelheim v3.1.1, ``sample`` ("1pct", "25pct"; calibrated at 25%):
+    the config ``showcase/open_kelheim.py`` prepares, with its strategies
+    for persons (85% ChangeExpBeta, 10% each of ReRoute, SubtourModeChoice
+    and TimeAllocationMutator: 26% innovation), or ``MOBSLIM_KELHEIM_<SAMPLE>``
+    (a config file); with kinematic waves, as its Java run (the preparation
+    drops them for the performance showcase)."""
+    from mobslim.config.matsim import MatsimConfig
+
+    path = Path(os.environ.get(f"MOBSLIM_KELHEIM_{sample.upper()}") or (
+        ROOT / "showcase" / "output" / "perf" / f"open-kelheim-{sample}" / "config.xml"))
+    if not path.exists():
+        raise SystemExit(f"No Open Kelheim {sample} config at {path}: run "
+                         f"`python showcase/open_kelheim.py {sample}`.")
+    return MatsimConfig.load(path).set("qsim", "trafficDynamics", "kinematicWaves")
+
+
+def kelheim_fares():
+    """Open Kelheim's pt fares (its Java run, v3.1.1: ``DistanceBasedPtFareHandler``
+    and ``PtFareUpperBoundHandler`` of MATSim 2025.0-PR3328): per trip,
+    ``max(2, 1.6 + 0.00017 d)`` up to 50 km, ``max(2, 30 + 0.00025 d)``
+    beyond, ``d`` the straight line from the first to the last pt stop; a
+    day's fares at most 1.5 times the dearest."""
+    from mobslim.scoring import DistanceClass, FareRule, Fares
+
+    rule = FareRule("distance", name="kelheim", distance="stops_beeline", min_fare=2.0,
+                    classes=(DistanceClass(50_000, 1.6, 0.00017), DistanceClass(math.inf, 30.0, 0.00025)),
+                    transaction_partner="distance based pt fare")
+    return Fares((rule,), cap_factor=1.5)
+
+
+def income_scorer(cfg, fares=None):
+    """The config's scoring with an income-dependent marginal utility of money
+    (``IncomeDependentUtilityOfMoneyPersonScoringParameters``, which Open
+    Kelheim's and Open Berlin's Java runs bind) and ``fares``."""
+    from mobslim.config.matsim import scoring_params_by_subpopulation
+    from mobslim.scoring import CharyparNagelScorer, IncomeDependentMoney
+
+    params, by_subpop, unsupported = scoring_params_by_subpopulation(cfg)
+    if unsupported:
+        raise RuntimeError(f"unsupported scoring params: {unsupported}")
+    return CharyparNagelScorer(params, subpopulations=by_subpop, person_rules=[IncomeDependentMoney()],
+                               fares=fares)
+
+
+def kelheim_scorer(cfg):
+    """Open Kelheim's scoring: :func:`income_scorer` with its pt fares
+    (:func:`kelheim_fares`)."""
+    return income_scorer(cfg, kelheim_fares())
+
+
+# Open Berlin's run (v6.4, OpenBerlinScenario.TravelTimeBinding) routes bike
+# at BicycleTravelTime: length / min(the bike's 2.98 m/s, free speed) on
+# Berlin's network (no gradient, surface or infrastructure attributes), never
+# at congested times
+BERLIN_FREE_SPEED_ROUTED = frozenset({"bike"})
+# its TravelTimeBinding: ride routes at car's learned times, freight at
+# truck's (the config's travelTimeCalculator learns car and truck separately)
+BERLIN_TRAVEL_TIME_BINDINGS = {"ride": "car", "freight": "truck"}
+
+
+def freight_rule(scenario: str):
+    """How freight and commercial traffic (every subpopulation but
+    ``person``) replan: ``"reroute"`` (Open Berlin's OpenBerlinScenario:
+    ChangeExpBeta and ReRoute, so they innovate only by rerouting),
+    ``"select"`` (Open Kelheim: they keep their initial plans), or ``None``
+    (no such persons)."""
+    return ("reroute" if scenario.startswith("berlin")
+            else "select" if scenario.startswith("kelheim") else None)
+
+
+def has_select_only(scenario: str) -> bool:
+    """Scenarios with persons whose replanning a share policy must limit
+    (see :func:`freight_rule`)."""
+    return freight_rule(scenario) is not None
+
+
 def berlin_config(sample: str):
     """Open Berlin v6.4, ``sample`` ("1pct", "10pct"), from its initial
     plans: the config ``showcase/open_berlin.py`` prepares (``prepare(out,
     "<sample>-initial", ...)``), or ``MOBSLIM_BERLIN_<SAMPLE>`` (a config
     file), with Open Berlin's strategies for persons (``BERLIN_STRATEGIES``)
-    added, as ``config-replanning.xml`` beside it."""
+    added, as ``config-replanning.xml`` beside it; with kinematic waves, as
+    its Java run (the preparation drops them for the performance showcase)."""
     from mobslim.config.matsim import MatsimConfig
 
     path = Path(os.environ.get(f"MOBSLIM_BERLIN_{sample.upper()}") or (
@@ -230,7 +335,7 @@ def berlin_config(sample: str):
         part = out.with_name(f"{out.name}.{os.getpid()}.part")
         part.write_text(text, encoding="utf-8")
         part.replace(out)
-    return MatsimConfig.load(out)
+    return MatsimConfig.load(out).set("qsim", "trafficDynamics", "kinematicWaves")
 
 
 class Setup:
@@ -261,7 +366,12 @@ class Setup:
                 return Controller(grids.scenario("multimodal", seed=1, persons=GRID_PERSONS),
                                   scorer=CharyparNagelScorer(grids.scoring("multimodal")), **kw)
         else:
-            cfg = siouxfalls_config() if scenario == "siouxfalls" else berlin_config(scenario[6:])
+            if scenario == "siouxfalls":
+                cfg = siouxfalls_config()
+            elif scenario.startswith("kelheim"):
+                cfg = kelheim_config(scenario[7:])
+            else:
+                cfg = berlin_config(scenario[6:])
             self.base = published_strategies(cfg)
             self.modes = MODES if scenario == "siouxfalls" else ("car", "pt", "walk", "bike", "ride")
             self.description = scenario
@@ -269,17 +379,31 @@ class Setup:
 
             qsim = mobsim_params(cfg)[0]
             self.mobsim = {k: qsim[k] for k in ("flow_capacity_factor", "storage_capacity_factor",
-                                                "stuck_time", "end_time") if k in qsim}
+                                                "stuck_time", "end_time", "link_dynamics",
+                                                "traffic_dynamics") if k in qsim}
+
+            scorer = ({"scorer": kelheim_scorer(cfg)} if scenario.startswith("kelheim")
+                      else {"scorer": income_scorer(cfg)} if scenario.startswith("berlin") else {})
 
             def make(**kw):
-                return Controller.from_matsim_config(cfg, **kw)
+                controller = Controller.from_matsim_config(cfg, **scorer, **kw)
+                if scenario.startswith("berlin"):
+                    from dataclasses import replace
+
+                    sc = controller.scenario
+                    sources = dict(sc.travel_time_sources or {})
+                    sources.update({m: s for m, s in BERLIN_TRAVEL_TIME_BINDINGS.items()
+                                    if s in sources})
+                    controller.scenario = replace(sc, free_speed_routed_modes=BERLIN_FREE_SPEED_ROUTED,
+                                                  travel_time_sources=sources)
+                return controller
         self.make = make
 
-    def select_only(self, controller):
-        """Persons who never innovate: in Open Berlin, freight and
-        commercial traffic (every subpopulation but ``person``), which keep
-        their initial plans (Open Berlin reroutes them); elsewhere none."""
-        if not self.name.startswith("berlin"):
+    def freight(self, controller):
+        """Freight and commercial traffic (every subpopulation but
+        ``person``) in Open Berlin and Open Kelheim, as a mask; elsewhere
+        ``None``. How they replan: :func:`freight_rule`."""
+        if not has_select_only(self.name):
             return None
         import numpy as np
 
@@ -331,7 +455,7 @@ def build(spec: dict, out: Path):
     config = {"scenario": setup.description, "modes": list(setup.modes),
               "mobsim": "HermesSim (the config's qsim params; defaults for the rest)",
               "mobsim_params": setup.mobsim}
-    if method.startswith("fixed") and spec["scenario"].startswith("berlin"):
+    if method.startswith("fixed") and has_select_only(spec["scenario"]):
         # as below, as a share policy, which can leave freight select-only
         from experiments.adaptive_innovation.adaptive_runs import AnnealedShare
 
@@ -413,12 +537,17 @@ def build(spec: dict, out: Path):
     controller = setup.make(mobsim=HermesSim(HermesSimParams(**setup.mobsim), weights=weights), strategies=manager,
                             params=ControllerParams(iterations=iterations, seed=seed),
                             listeners=listeners)
-    mask = setup.select_only(controller)
+    mask = setup.freight(controller)
     if mask is not None:
         if not hasattr(manager, "select_only"):
-            raise ValueError(f"{method}: select-only persons need a share policy")
-        manager.select_only = mask
-        config["select_only_persons"] = int(mask.sum())
+            raise ValueError(f"{method}: freight that only selects or reroutes needs a share policy")
+        if freight_rule(spec["scenario"]) == "select":
+            manager.select_only = mask
+            config["select_only_persons"] = int(mask.sum())
+        else:
+            names = {s.name for _, s in base.strategies if s.name.lower() == "reroute"}
+            manager.innovate_only = (mask, names)
+            config["reroute_only_persons"] = int(mask.sum())
     return controller, policy, config
 
 

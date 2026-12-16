@@ -5,26 +5,29 @@
 Writes ``docs/_static/showcase/adaptive_<figure>_{light,dark}.svg``. The
 adaptive methods load the network as their best plans would while they
 innovate; the baseline and the naive methods are run as MATSim would
-(``_nw``: everyone loads it; the loading figures compare the two). Every
-run is measured against the baseline's limit:
-MATSim's Sioux Falls strategies, innovation annealed linearly from 4% to 0
-over 500 to 8,000 iterations, then 100 select-only, and the value each
-measure approaches as that length grows (``analysis.limits``; trip
-durations, which show no limit yet: the 8,000-iteration runs). The
-reference is drawn the same way everywhere: a dashed ink line, shaded +-1
-standard error (or the longest runs' range). The figures follow the page:
+(``_nw``: everyone loads it). Every run is measured against its
+scenario's baseline: the config's strategies, innovation annealed linearly
+from the config's share to 0 over several lengths, then 100 select-only,
+and the value each measure approaches as that length grows
+(``analysis.limits``; trip durations, which show no limit: the longest
+baseline's runs). The reference is drawn the same way everywhere: a dashed
+ink line, shaded +-1 standard error (or the longest runs' range).
 
+The figures that explain the method are drawn on one scenario, ``DOC``
+(Open Kelheim 25%); ``scores_<scenario>`` and ``efficiency_<scenario>`` on
+each. They follow the page:
+
+* ``scores_<scenario>``: each scenario's runs over the iterations;
 * ``baseline_lengths``, ``baseline_convergence``: the baseline's lengths
   and its limit;
 * ``naive_scores``, ``naive_final``: the naive methods (fixed 5%, 10%,
-  15%, annealed 30% -> 0%, 1,000 iterations);
-* ``efficiency``, ``results_iterations``, ``results_final``: the best naive
-  method, Adaptive share and Adaptive per kind against the baseline;
+  15%, annealed 30% -> 0%);
+* ``efficiency_<scenario>``, ``results_iterations``, ``results_final``: the
+  best naive method, Adaptive share and Adaptive per kind against the
+  baseline;
 * ``share``, ``gain_noise``, ``stopping``: how Adaptive share sets its
   share and when it stops;
-* ``kind_detail``: Adaptive per kind, by kind;
-* ``loading_iterations``, ``loading_final``, ``load_rules``: the naive
-  methods with and without the best plans' load.
+* ``kind_detail``: Adaptive per kind, by kind.
 
 With ``ADAPTIVE_PREVIEW`` set to a directory, PNG previews are written there too.
 """
@@ -52,6 +55,7 @@ from experiments.adaptive_innovation.analysis import (
     suffix,
 )
 from experiments.adaptive_innovation.run import (
+    ADAPTIVE_MAX,
     RESULTS,
     SEEDS,
     SELECT_TAIL,
@@ -59,10 +63,10 @@ from experiments.adaptive_innovation.run import (
 )
 from showcase.weaving.report import SERIES, STATIC, THEMES
 
-LENGTH = 1000
-BASELINE_1K = "baseline_L1100_nw_s{s}"  # the baseline annealed over 1,000 (+100 select-only)
-PERSONS = 84110  # Sioux Falls
-# the naive methods, 1,000 iterations: (run prefix, label, palette slot)
+DOC = "kelheim25pct"  # the scenario the figures explaining the method are drawn on
+TAIL = suffix(DOC)
+# the naive methods: (run prefix, label, palette slot); their length per
+# scenario is whatever was run (see naive_sets)
 NAIVE = [
     ("fixed5", "5% innovation", 6),
     ("fixed10", "10% innovation", 5),
@@ -73,8 +77,11 @@ NAIVE = [
 # (label, run pattern, palette slot)
 # the innovation stop: gain not significantly above the placebos' and the placebos' not
 # falling, for one plan change per agent (see adaptive_runs)
-SHARE_RUN = "share-ratio-churnclock-cap50_L1500_s{s}"
-KIND_RUN = "kind-ratio-churnclock-cap50_L1500_s{s}"
+# select-only ends at the churn cap, the score and noise settled, or the cap
+SHARE_RUN = "share-ratio-churnclock-cap50-settled_L1500_s{s}"
+KIND_RUN = "kind-ratio-churnclock-cap50-settled_L1500_s{s}"
+# (the ids without -settled: the same runs with the first select-only rule,
+# identical until the settled run ends; fig_stopping draws them on)
 ADAPTIVE = [("Adaptive share", SHARE_RUN, 0), ("Adaptive per kind", KIND_RUN, 1)]
 # Open Berlin: the z test too
 ZTEST_RUNS = [("Adaptive per kind, z test", "kind-ratio-churnclock-ztest-cap50_L1500_s{s}", 1)]
@@ -88,11 +95,10 @@ FINAL = [
     ("d_trip_time", "trip duration (%)", 100.0),
     ("d_trip_dist", "trip distance (%)", 100.0),
 ]
-CAR_TRIPS = ("d_trip_time_car", "car trip duration (%)", 100.0)
 SMOOTH = 9  # centred rolling mean over iterations
 FINAL_KEY = {"score_exec_mean": "score", "mode_share_car": "share_car", "trip_time_mean": "trip_time",
              "trip_dist_mean": "trip_dist", "trip_time_car": "trip_time_car"}
-LIMIT_NOTE = "dashed: the baseline's limit (trip times: its 8,000-iteration runs)"
+LIMIT_NOTE = "dashed: the baseline's limit (trip times: its longest runs)"
 
 
 def done(r):
@@ -101,15 +107,6 @@ def done(r):
 
 def ids(pattern):
     return [pattern.format(s=s) for s in SEEDS if done(pattern.format(s=s))]
-
-
-# the naive methods run as MATSim would: everyone loading the network, no
-# best plans' load (the loading section compares the two)
-NAIVE_LOAD = False
-
-
-def naive_pattern(prefix, weights=NAIVE_LOAD):
-    return f"{prefix}_L{LENGTH}{'' if weights else '_nw'}_s{{s}}"
 
 
 def color(slot, mode):
@@ -187,7 +184,7 @@ def _ylim(ax, values, lo_q=0.005, hi_q=0.995):
 def _limit(key, scale=1.0):
     """The reference for a final measure (``analysis.limits``): ``(value,
     half-width of its band)``, scaled."""
-    lim = limits()[key]
+    lim = limits(scenario=DOC)[key]
     return lim["value"] * scale, lim["se"] * abs(scale)
 
 
@@ -218,11 +215,27 @@ def _end_marker(ax, pattern, key, scale, xmax, c):
     return None
 
 
-def _best_naive(report=None, tail: str = "") -> tuple:
-    """The naive method (as MATSim would run it) with the best mean final
-    score (``tail``: a scenario's run id suffix)."""
-    return max(NAIVE, key=lambda m: _finals(naive_pattern(m[0]) + tail)["score"].mean()
-               if ids(naive_pattern(m[0]) + tail) else -np.inf)
+def _best_naive(scenario: str = DOC) -> tuple:
+    """``(label, run pattern, palette slot)`` of the naive method (as MATSim
+    would run it) with the best mean final score on ``scenario``."""
+    return max(naive_sets(scenario), key=lambda m: _finals(m[1])["score"].mean())
+
+
+def _naive_length(scenario: str = DOC) -> int:
+    """The naive methods' length on ``scenario`` (the longest run)."""
+    return max(parse_run_id(pattern.format(s=1))["length"] for _, pattern, _ in naive_sets(scenario))
+
+
+def _baseline_patterns(scenario: str = DOC) -> list[tuple[int, str]]:
+    """``(annealing length, run pattern)`` of each baseline length run on
+    ``scenario``, shortest first."""
+    return [(n, f"baseline_L{n + SELECT_TAIL}_nw_s{{s}}{suffix(scenario)}")
+            for n in sorted({n for n, _ in baseline_runs(scenario=scenario)})]
+
+
+def _initial_share(scenario: str = DOC) -> float:
+    """The config's innovation share: the baseline's at its first iteration."""
+    return float(metrics(baseline_runs(scenario=scenario)[0][1])["share"].iloc[0])
 
 
 # ------------------------------------------------------- over the iterations
@@ -279,8 +292,9 @@ def fig_naive_scores(mode):
     h, band = _limit_h(ax, mode, "score", 1.0)
     handles = {"the baseline's limit": h}
     late = [band]
-    xmax = LENGTH
-    lines = [(label, naive_pattern(p), color(slot, mode), LENGTH) for p, label, slot in NAIVE]
+    length = _naive_length()
+    xmax = length
+    lines = [(label, pattern, color(slot, mode), length) for label, pattern, slot in naive_sets(DOC)]
     for label, pattern, c, end in lines:
         xy = _seed_mean(pattern, "score_exec_mean")
         if xy is None:
@@ -290,7 +304,7 @@ def fig_naive_scores(mode):
         handles.setdefault(label, h)
         late.append(y[xy[0] >= 50])
         _end_marker(ax, pattern, "score", 1.0, end, c)
-    ax.axvspan(LENGTH - SELECT_TAIL, LENGTH, color=th["muted"], alpha=0.08, lw=0)
+    ax.axvspan(length - SELECT_TAIL, length, color=th["muted"], alpha=0.08, lw=0)
     ax.set_xlim(0, xmax)
     ax.xaxis.set_major_formatter(lambda v, _: f"{v:,.0f}")
     ax.set_xlabel("iteration (shaded: the last 100, select-only)", color=th["muted"], fontsize=8)
@@ -301,28 +315,16 @@ def fig_naive_scores(mode):
     _save(fig, "naive_scores", mode)
 
 
-def fig_loading_iterations(mode):
-    """15% innovation with and without the best plans' load."""
-    th = THEMES[mode]
-    lines = [("15% innovation, everyone loading the network", naive_pattern("fixed15", False), th["muted"]),
-             ("15% innovation, the best plans' load", naive_pattern("fixed15", True), color(3, mode))]
-    cols = [("score_exec_mean", "mean executed score", 1.0), ("mode_share_car", "car share", 1.0),
-            ("trip_time_car", "car trip (min)", 1 / 60)]
-    _lines_over_iterations(mode, "loading_iterations", lines, cols, LENGTH,
-                           f"Mean of 3 seeds; dots: final values; {LIMIT_NOTE}; "
-                           "light shading: select-only, no load")
-
-
 def fig_results_iterations(report, mode):
     """The best naive method and the adaptive methods over their iterations
     (mean of seeds, while every seed runs; dots: final values, where each
     run ends)."""
-    p, label, slot = _best_naive(report)
-    lines = [(f"best naive: {label}", naive_pattern(p), color(slot, mode))]
-    lines += [(lab, pattern, color(c, mode)) for lab, pattern, c in ADAPTIVE]
+    label, pattern, slot = _best_naive()
+    lines = [(f"best naive: {label}", pattern, color(slot, mode))]
+    lines += [(lab, pattern + TAIL, color(c, mode)) for lab, pattern, c in ADAPTIVE]
     cols = [("score_exec_mean", "mean executed score", 1.0), ("mode_share_car", "car share", 1.0),
             ("trip_time_mean", "trip (min)", 1 / 60), ("trip_dist_mean", "trip (km)", 1 / 1000)]
-    _lines_over_iterations(mode, "results_iterations", lines, cols, LENGTH + SELECT_TAIL,
+    _lines_over_iterations(mode, "results_iterations", lines, cols, ADAPTIVE_MAX,
                            f"Mean of 3 seeds; dots: final values, where the runs end; {LIMIT_NOTE}",
                            ncol=3, shade=False, logx=True)
 
@@ -372,31 +374,24 @@ def _forest(report, mode, name, rows, cols, note):
             lab.set_fontweight("bold")
     axes[0].set_ylim(-0.7, len(rows) - 0.3)
     fig.tight_layout(rect=(0, 0.6 / height, 1, 1))
-    fig.text(0.01, 0.06 / height, "Difference from the baseline's limit (0, dashed; shaded: ±1 s.e.; trip durations: from the "
-             "8,000-iteration runs, shaded: their range).\n" + note,
+    fig.text(0.01, 0.06 / height, "Difference from the baseline's limit (0, dashed; shaded: ±1 s.e.; trip durations: from its "
+             "longest runs, shaded: their range).\n" + note,
              color=th["muted"], fontsize=7.5, linespacing=1.4)
     _save(fig, name, mode)
 
 
 def fig_naive_final(report, mode):
-    best = _best_naive(report)
-    rows = [(label, naive_pattern(p), color(slot, mode), (p, label, slot) == best, None)
-            for p, label, slot in NAIVE]
+    best = _best_naive()
+    rows = [(label, pattern, color(slot, mode), (label, pattern, slot) == best, None)
+            for label, pattern, slot in naive_sets(DOC)]
     _forest(report, mode, "naive_final", rows, FINAL,
             "Large dots: mean of 3 seeds; bold: the best naive method.")
 
 
-def fig_loading_final(report, mode):
-    rows = [(label, naive_pattern(p, True), color(slot, mode), False, naive_pattern(p, False))
-            for p, label, slot in NAIVE]
-    _forest(report, mode, "loading_final", rows, [FINAL[0], FINAL[1], FINAL[2], CAR_TRIPS],
-            "Hollow: everyone loading the network; filled: the best plans' load.")
-
-
 def fig_results_final(report, mode):
-    p, label, slot = _best_naive(report)
-    rows = [(f"best naive: {label}", naive_pattern(p), color(slot, mode), False, None)]
-    rows += [(lab, pattern, color(c, mode), lab == "Adaptive share", None) for lab, pattern, c in ADAPTIVE]
+    label, pattern, slot = _best_naive()
+    rows = [(f"best naive: {label}", pattern, color(slot, mode), False, None)]
+    rows += [(lab, pattern + TAIL, color(c, mode), lab == "Adaptive share", None) for lab, pattern, c in ADAPTIVE]
     _forest(report, mode, "results_final", rows, FINAL,
             "Large dots: mean of 3 seeds; the adaptive methods stop by themselves.")
 
@@ -428,23 +423,24 @@ def fig_share(report, mode):
     th = THEMES[mode]
     fig, ax = _fig(7.0, 3.0)
     _style(ax, mode)
-    p, label, slot = _best_naive(report)
-    for lab, pattern, c in [("baseline, 4% → 0% over 1,000", BASELINE_1K, th["muted"]),
-                            (f"best naive: {label}", naive_pattern(p), color(slot, mode))]:
+    label, naive, slot = _best_naive()
+    n, base = _baseline_patterns()[1]  # the second-shortest baseline
+    for lab, pattern, c in [(f"baseline, {_initial_share():.0%} → 0% over {n:,}", base, th["muted"]),
+                            (f"best naive: {label}", naive, color(slot, mode))]:
         xy = _seed_mean(pattern, "share")
         if xy is not None:
             ax.plot(xy[0] - 1, xy[1], color=c, lw=1.2, label=lab)
-    for n, r in enumerate(ids(SHARE_RUN)):
+    for k, r in enumerate(ids(SHARE_RUN + TAIL)):
         m = metrics(r)
         ax.plot(m["iteration"], m["share"], color=color(0, mode), lw=1.0, alpha=0.9,
-                label="Adaptive share (each seed)" if n == 0 else None)
+                label="Adaptive share (each seed)" if k == 0 else None)
         ax.scatter([m["iteration"].iloc[-1]], [0], color=color(0, mode), s=14, lw=0, zorder=5, clip_on=False)
     ax.set_xlim(0, SHARE_XMAX)
     ax.set_ylim(0, 0.8)
     ax.yaxis.set_major_formatter(lambda v, _: f"{v:.0%}")
     ax.set_ylabel("share of agents innovating", color=th["muted"], fontsize=8)
     ax.set_xlabel(f"iteration (dots: where each Adaptive share seed ends; the others run to "
-                  f"{LENGTH:,} and {LENGTH + SELECT_TAIL:,})", color=th["muted"], fontsize=8)
+                  f"{_naive_length():,} and {n + SELECT_TAIL:,})", color=th["muted"], fontsize=8)
     handles, labels = ax.get_legend_handles_labels()
     fig.tight_layout(rect=(0, 0.13, 1, 1))
     _fig_legend(fig, handles, labels, mode, ncol=3)
@@ -464,7 +460,7 @@ def fig_gain_noise(mode):
     th = THEMES[mode]
     fig, axes = _fig(7.6, 3.2, ncols=2, sharex=True)
     handles = {}
-    for r in ids(SHARE_RUN):
+    for r in ids(SHARE_RUN + TAIL):
         m = metrics(r)
         x = m["iteration"]
         stop, _ = _select_start(r)
@@ -481,7 +477,7 @@ def fig_gain_noise(mode):
     axes[0].set_ylabel("utils per innovation", color=th["muted"], fontsize=8)
     axes[1].set_ylim(0, 1)
     axes[1].yaxis.set_major_formatter(lambda v, _: f"{v:.0%}")
-    xmax = max(len(metrics(r)) for r in ids(SHARE_RUN))
+    xmax = max(len(metrics(r)) for r in ids(SHARE_RUN + TAIL))
     for ax, title in zip(axes, ("(a) gain and noise", "(b) share and churn")):
         _style(ax, mode)
         ax.set_xlim(0, xmax)
@@ -494,40 +490,44 @@ def fig_gain_noise(mode):
 
 def fig_stopping(mode):
     """Adaptive share either side of the innovation stop, each seed: (a) the
-    placebos' gain as a multiple of its value when innovation stopped (the
-    floor; log scale), (b) the mean executed score. Dots: where each run
-    ends (no longer significantly above the floor)."""
+    placebos' gain as a multiple of its value when innovation stopped (log
+    scale), (b) the mean executed score. Lines: the run continued to the
+    cap (the first select-only rule, identical until then); dots: where
+    select-only ends (the churn cap, or the score and noise settled)."""
     th = THEMES[mode]
     fig, axes = _fig(7.6, 3.1, ncols=2, sharex=True)
-    before = 60
-    xmax = 10
-    lows = []
-    for r in ids(SHARE_RUN):
-        m = metrics(r)
+    before, after = 60, 400
+    lows, highs = [], []
+    for r in ids(SHARE_RUN + TAIL):
+        long = r.replace("-settled", "")
+        m = metrics(long if done(long) else r)
         stop, floor = _select_start(r)
         x = m["iteration"].to_numpy() - stop
-        keep = (x >= -before) & (m["iteration"].to_numpy() >= 2)  # measured from iteration 2
+        keep = (x >= -before) & (x <= after) & (m["iteration"].to_numpy() >= 2)  # measured from iteration 2
         z = m["policy_null"].to_numpy() / floor
         y = m["score_exec_mean"].to_numpy()
         axes[0].plot(x[keep], z[keep], color=color(0, mode), lw=1.0)
-        axes[0].scatter([x[-1]], [z[-1]], color=color(0, mode), s=16, lw=0, zorder=5)
         axes[1].plot(x[keep], y[keep], color=color(0, mode), lw=1.0)
-        axes[1].scatter([x[-1]], [y[-1]], color=color(0, mode), s=16, lw=0, zorder=5)
-        xmax = max(xmax, x[-1])
+        e = metrics(r)
+        xe = int(e["iteration"].iloc[-1]) - stop
+        axes[0].scatter([xe], [e["policy_null"].iloc[-1] / floor], color=color(0, mode), s=16, lw=0, zorder=5)
+        axes[1].scatter([xe], [e["score_exec_mean"].iloc[-1]], color=color(0, mode), s=16, lw=0, zorder=5)
         lows.append(np.nanmin(y[keep]))
+        highs.append(np.nanmax(y[keep]))
     axes[0].set_yscale("log")
     axes[0].axhline(1, color=th["text"], lw=0.9, ls=(0, (4, 2)))
     _limit_h(axes[1], mode, "score", 1.0)
     for ax, title in zip(axes, ("(a) placebos' gain ÷ its value at the stop", "(b) mean executed score")):
         _style(ax, mode)
         ax.axvline(0, color=th["muted"], lw=0.8)
-        ax.set_xlim(-before, xmax + 5)
+        ax.set_xlim(-before, after)
         ax.set_title(title, color=th["text"], fontsize=8.5, loc="left")
         ax.set_xlabel("iterations since innovation stopped (3 seeds)", color=th["muted"], fontsize=8)
-    axes[1].set_ylim(min(lows) - 0.01, limits()["score"]["value"] + 0.02)
+    axes[1].set_ylim(min(lows) - 0.01, max(np.nanmax(highs), _limit("score")[0]) + 0.02)
     fig.tight_layout(rect=(0, 0.08, 1, 1))
-    fig.text(0.5, 0.01, "Dots: each run's end, the placebos' gain no longer significantly above its value at the stop "
-             "(dashed, left); right: the baseline's limit", color=th["muted"], fontsize=7.5, ha="center")
+    fig.text(0.5, 0.01, "Dots: where select-only ends; lines: the same run carried on; "
+             "dashed: the value at the stop (left), the baseline's limit (right)",
+             color=th["muted"], fontsize=7.5, ha="center")
     _save(fig, "stopping", mode)
 
 
@@ -538,7 +538,7 @@ def fig_kind_detail(mode):
     share of agents innovating; (c) the share of its new plans that beat the
     person's best."""
     th = THEMES[mode]
-    runs = ids(KIND_RUN)
+    runs = ids(KIND_RUN + TAIL)
     if not runs:
         return
     fig, axes = _fig(7.6, 3.3, ncols=3, sharex=True)
@@ -587,24 +587,9 @@ def fig_kind_detail(mode):
     _save(fig, "kind_detail", mode)
 
 
-# ------------------------------------------------------------ the load
-
-def fig_load_rules(report, mode):
-    """10% innovation, 1,000 iterations: everyone loading the network, and
-    the best plans' load by each rule."""
-    rows = [("everyone loading", naive_pattern("fixed10", False), THEMES[mode]["muted"], False, None),
-            ("distance", "fixed10_L1000_ldistance_s{s}", color(6, mode), False, None),
-            ("duration", "fixed10_L1000_lduration_s{s}", color(3, mode), False, None),
-            ("unit (the default)", "fixed10_L1000_lunit_s{s}", color(0, mode), True, None)]
-    _forest(report, mode, "load_rules", rows, [FINAL[0], FINAL[1], FINAL[2], CAR_TRIPS],
-            "10% innovation, 1,000 iterations; large dots: mean of 3 seeds.")
-
-
 # ------------------------------------------------- the baseline's length
 
-# annealing lengths (4% -> 0 over N iterations, then 100 select-only): run patterns
-BASELINE_LENGTHS = [(n, f"baseline_L{n + SELECT_TAIL}_nw_s{{s}}") for n in (500, 1000, 2000, 4000, 8000)]
-BASELINE_SLOTS = {500: 4, 1000: 3, 2000: 6, 4000: 2, 8000: 0}
+BASELINE_SLOTS = [4, 3, 6, 2, 0]  # palette slots, shortest first
 # measure: (final_values key, metrics column, title, scale)
 CONVERGE = [("score", "score_exec_mean", "mean executed score", 1.0),
             ("share_car", "mode_share_car", "car share (%)", 100.0),
@@ -612,7 +597,7 @@ CONVERGE = [("score", "score_exec_mean", "mean executed score", 1.0),
             ("trip_time_car", "trip_time_car", "car trip duration (min)", 1 / 60)]
 
 
-def baseline_finals(scenario: str = "siouxfalls") -> pd.DataFrame:
+def baseline_finals(scenario: str = DOC) -> pd.DataFrame:
     """Final values of every baseline length's seeds, with ``length``."""
     return pd.DataFrame([{"length": n, "run": r, **final_values(r)}
                          for n, r in baseline_runs(scenario=scenario)])
@@ -625,19 +610,20 @@ def fig_baseline_lengths(mode):
     cols = [CONVERGE[0], CONVERGE[1], CONVERGE[3]]
     fig, axes = _fig(7.6, 3.2, ncols=len(cols), sharex=True)
     handles = {}
-    xmax = max(n for n, _ in BASELINE_LENGTHS) + SELECT_TAIL
+    lengths = _baseline_patterns()
+    xmax = lengths[-1][0] + SELECT_TAIL
     for ax, (key, col, title, scale) in zip(axes, cols):
         _style(ax, mode)
         late = []
-        for n, pattern in BASELINE_LENGTHS:
+        for i, (n, pattern) in enumerate(lengths):
             xy = _seed_mean(pattern, col)
             if xy is None:
                 continue
-            c = color(BASELINE_SLOTS[n], mode)
+            c = color(BASELINE_SLOTS[i], mode)
             y = _smooth(xy[1]) * scale
             (h,) = ax.plot(xy[0], y, color=c, lw=1.1)
             handles.setdefault(f"{n:,} iterations", h)
-            late.append(y[xy[0] >= 300])
+            late.append(y[xy[0] >= min(300, lengths[0][0] // 2)])
             f = _finals(pattern)
             ax.scatter([xy[0][-1]], [f[key].mean() * scale], color=c, s=18, lw=0, zorder=5)
         _ylim(ax, late)
@@ -650,6 +636,15 @@ def fig_baseline_lengths(mode):
     _save(fig, "baseline_lengths", mode)
 
 
+def _length_ticks(ax, lengths, lo, hi):
+    """A log x axis over the baseline's annealing lengths."""
+    ax.set_xscale("log")
+    ax.set_xticks(lengths)
+    ax.set_xticklabels([f"{n / 1000:g}k" for n in lengths])
+    ax.minorticks_off()
+    ax.set_xlim(lo, hi)
+
+
 def fig_baseline_convergence(mode):
     """Final values against the annealing length (log axis): seeds (small),
     means (large), the fit ``y_inf + b N^-c`` and its asymptote (dashed,
@@ -659,7 +654,9 @@ def fig_baseline_convergence(mode):
     if d.empty:
         return
     fig, axes = _fig(7.6, 2.9, ncols=len(CONVERGE))
-    grid = np.geomspace(400, 16000, 200)
+    lengths = sorted(d["length"].unique())
+    lo, hi = lengths[0] * 0.8, lengths[-1] * 2
+    grid = np.geomspace(lo, hi, 200)
     for ax, (key, _, title, scale) in zip(axes, CONVERGE):
         _style(ax, mode)
         y = d[key] * scale
@@ -679,11 +676,7 @@ def fig_baseline_convergence(mode):
             slope = float(np.polyfit(np.log2(d["length"]), y, 1)[0])
             ax.text(0.97, 0.92, f"no limit fitted:\n{slope:+.2g} per doubling", transform=ax.transAxes,
                     ha="right", va="top", fontsize=7.5, color=color(0, mode))
-        ax.set_xscale("log")
-        ax.set_xticks([500, 1000, 2000, 4000, 8000])
-        ax.set_xticklabels(["0.5k", "1k", "2k", "4k", "8k"])
-        ax.minorticks_off()
-        ax.set_xlim(400, 16000)
+        _length_ticks(ax, lengths, lo, hi)
         ax.set_title(title, color=th["text"], fontsize=8.5, loc="left")
         ax.set_xlabel("annealing length N", color=th["muted"], fontsize=8)
     fig.tight_layout(rect=(0, 0.16, 1, 1))
@@ -695,10 +688,10 @@ def fig_baseline_convergence(mode):
 
 
 # runs placed on the baseline's curve: (label, pattern, palette slot, marker)
-def efficiency_runs(scenario: str = "siouxfalls"):
+def efficiency_runs(scenario: str = DOC):
     tail = suffix(scenario)
-    p, label, slot = _best_naive(tail=tail)
-    return [(f"{label} (best naive)", naive_pattern(p) + tail, slot, "s"),
+    label, pattern, slot = _best_naive(scenario)
+    return [(f"{label} (best naive)", pattern, slot, "s"),
             ("Adaptive share", SHARE_RUN + tail, 0, "o"),
             ("Adaptive per kind", KIND_RUN + tail, 1, "D")]
 
@@ -714,12 +707,13 @@ def saving(pattern) -> dict:
     runs = ids(pattern)
     it = float(np.mean([_iterations(r) for r in runs]))
     score = float(_finals(pattern)["score"].mean())
-    need = baseline_equivalent(score)
-    return {"iterations": it, "below": limits()["score"]["value"] - score, "baseline_needs": need,
+    need = baseline_equivalent(score, scenario=scenario_of(runs[0]))
+    return {"iterations": it, "below": limits(scenario=scenario_of(runs[0]))["score"]["value"] - score,
+            "baseline_needs": need,
             "saving": 1 - it / need}
 
 
-def fig_efficiency(mode, scenario: str = "siouxfalls"):
+def fig_efficiency(mode, scenario: str = DOC):
     """Final score against the iterations a run took (log axis): the
     baseline's lengths (annealed 4% -> 0, +100 select-only) with their fit
     ``y_inf + b N^-c`` (N the annealing length), and the other methods as
@@ -736,13 +730,15 @@ def fig_efficiency(mode, scenario: str = "siouxfalls"):
     means = d["score"].groupby(total).mean()
     ax.scatter(total, d["score"], color=th["muted"], s=9, lw=0, alpha=0.7, zorder=3)
     (hb,) = ax.plot(means.index, means.values, "o", color=th["text"], ms=5, zorder=4)
-    handles = {"baseline, 4% → 0% over 0.5k-8k": hb}
+    lengths = sorted(d["length"].unique())
+    span = f"{lengths[0] / 1000:g}k-{lengths[-1] / 1000:g}k"
+    handles = {f"baseline, {_initial_share(scenario):.0%} → 0% over {span}": hb}
     fit = fit_asymptote(d["length"], d["score"])
     if fit is not None:
         y_inf, b, c, se = fit
-        grid = np.geomspace(500, 16000, 200)
+        grid = np.geomspace(lengths[0], 16000, 200)
         ax.plot(grid + SELECT_TAIL, y_inf + b * (grid / 1000) ** -c, color=th["text"], lw=0.9, zorder=2)
-        below = np.geomspace(60, 500, 50)  # extrapolated below the shortest run: dotted
+        below = np.geomspace(60, lengths[0], 50)  # extrapolated below the shortest run: dotted
         ax.plot(below + SELECT_TAIL, y_inf + b * (below / 1000) ** -c, color=th["text"], lw=0.9,
                 ls=(0, (1, 2)), zorder=2)
         ax.axhspan(y_inf - se, y_inf + se, color=th["muted"], alpha=0.15, lw=0, zorder=0)
@@ -778,7 +774,7 @@ def fig_efficiency(mode, scenario: str = "siouxfalls"):
     _save(fig, "efficiency" + suffix(scenario), mode)
 
 
-def naive_sets(scenario: str = "siouxfalls"):
+def naive_sets(scenario: str = DOC):
     """``(label, run pattern, palette slot)`` of each naive method run on
     ``scenario`` as MATSim would (``_nw``: no best plans' load), per length."""
     tail = suffix(scenario)
@@ -790,12 +786,12 @@ def naive_sets(scenario: str = "siouxfalls"):
     return out
 
 
-SCENARIO_TITLES = {"siouxfalls": "Sioux Falls", "griduncongested": "uncongested multimodal grid",
+SCENARIO_TITLES = {"kelheim25pct": "Open Kelheim 25%", "griduncongested": "uncongested multimodal grid",
                    "gridcongested": "congested multimodal grid",
                    "berlin1pct": "Open Berlin 1%", "berlin10pct": "Open Berlin 10%"}
 
 
-def fig_scores(mode, scenario: str = "siouxfalls"):
+def fig_scores(mode, scenario: str = DOC):
     """A scenario's results over the iterations (log axis): the mean executed
     score of the baseline at each length and the naive methods (both as
     MATSim would run them: no best plans' load; mean of seeds, smoothed),
@@ -868,14 +864,14 @@ def fig_scores(mode, scenario: str = "siouxfalls"):
 def main():
     report = json.loads((RESULTS / "report.json").read_text())
     for mode in ("light", "dark"):
-        for scenario in ("siouxfalls", "griduncongested", "gridcongested", "berlin1pct", "berlin10pct"):
+        for scenario in ("kelheim25pct", "griduncongested", "gridcongested", "berlin1pct", "berlin10pct"):
             if baseline_runs(scenario=scenario):
                 fig_scores(mode, scenario)
         fig_baseline_lengths(mode)
         fig_baseline_convergence(mode)
         fig_naive_scores(mode)
         fig_naive_final(report, mode)
-        fig_efficiency(mode)
+        fig_efficiency(mode, DOC)
         fig_efficiency(mode, "griduncongested")
         fig_results_iterations(report, mode)
         fig_results_final(report, mode)
@@ -883,9 +879,6 @@ def main():
         fig_gain_noise(mode)
         fig_stopping(mode)
         fig_kind_detail(mode)
-        fig_loading_iterations(mode)
-        fig_loading_final(report, mode)
-        fig_load_rules(report, mode)
     print(f"wrote {STATIC}/adaptive_*.svg")
     for label, pattern, _, _ in efficiency_runs():
         if ids(pattern):
