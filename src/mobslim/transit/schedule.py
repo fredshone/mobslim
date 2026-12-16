@@ -7,7 +7,9 @@ Everything is struct-of-arrays with dense int32 indices and CSR slices, like
 table          row             columns
 =============  ==============  ==============================================
 stops          stop ``s``      ``stop_ids``, ``stop_xy``, ``stop_link`` (-1 =
-                               none), ``stop_blocking``
+                               none), ``stop_blocking``, ``stop_attributes``
+                               (``{name: per-stop values}``, ``None`` where
+                               a stop has none; e.g. fare zones)
 lines          line ``l``      ``line_ids``
 routes         route ``r``     ``route_ids`` (``(line_id, route_id)``: route
                                ids are unique only per line), ``route_line``,
@@ -38,7 +40,7 @@ Arrays are read-only. Derived views are cached and dropped when pickling.
 
 import logging
 from dataclasses import dataclass, field, fields
-from typing import Hashable, Iterable, Sequence
+from typing import Hashable, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -82,6 +84,7 @@ class TransitSchedule:
     mtt_from: np.ndarray  # i4 stop
     mtt_to: np.ndarray  # i4 stop
     mtt_time: np.ndarray  # f8 [s]
+    stop_attributes: Mapping[str, tuple] = field(default_factory=dict)  # name -> value per stop
     _cache: dict = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
@@ -211,7 +214,7 @@ def build_schedule(network, stops: Sequence[tuple], routes: Sequence[dict],
                    transfers: Sequence[tuple] = ()) -> TransitSchedule:
     """Assemble and check a :class:`TransitSchedule`.
 
-    ``stops``: ``(id, x, y, link_id or None, blocking)``. ``routes``: dicts
+    ``stops``: ``(id, x, y, link_id or None, blocking[, attributes])``. ``routes``: dicts
     with ``line``, ``route``, ``mode``, ``links`` (link ids), ``stops``
     (``(stop_id, arrival, departure, await)``; a missing offset is ``None``
     and copies the other) and ``departures`` (``(id, time, vehicle_id)``).
@@ -226,7 +229,10 @@ def build_schedule(network, stops: Sequence[tuple], routes: Sequence[dict],
     """
     stop_ids = IdMap()
     stop_xy, stop_link, stop_blocking = [], [], []
-    for sid, x, y, link, blocking in stops:
+    attributes: dict[str, dict] = {}
+    for k, (sid, x, y, link, blocking, *rest) in enumerate(stops):
+        for name, value in (rest[0] if rest else {}).items():
+            attributes.setdefault(name, {})[k] = value
         if sid in stop_ids:
             raise ValueError(f"Duplicate stop id {sid!r}.")
         stop_ids.add(sid)
@@ -343,6 +349,8 @@ def build_schedule(network, stops: Sequence[tuple], routes: Sequence[dict],
         mtt_from=np.array(mtt_from, dtype=i4),
         mtt_to=np.array(mtt_to, dtype=i4),
         mtt_time=np.array(mtt_time, dtype=float),
+        stop_attributes={name: tuple(v.get(k) for k in range(len(stops)))
+                         for name, v in attributes.items()},
     )
 
 

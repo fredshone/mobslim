@@ -11,16 +11,41 @@ committed.
 :func:`prepare` writes a case's inputs: each person's selected plan from
 the calibrated plans (routed, so both MATSim and MobSlim simulate the same
 routes), or for a sample ending in :data:`INITIAL` from the initial plans
-(unrouted: each side routes them), and a MATSim config for plain MATSim. Open Berlin's own run adds,
-in Java, the scoring parameters of its 1,100 or so activity types
-(``home_86400``: typical duration 86,400 s) and its replanning; the config
-here carries the scoring parameters itself, and the showcase runs no
-replanning. Further changes to Open Berlin's config:
+(unrouted: each side routes them), and a MATSim config for plain MATSim.
+
+Open Berlin's own run (``OpenBerlinScenario``, v6.4) adds in Java:
+
+* the scoring parameters of its activity types (``Activities``: typical
+  duration from the suffix, ``home_86400`` 86,400 s, and each kind's opening
+  and closing times): the config here carries them (:func:`activity_params`);
+* ride's scoring from car's (``RideScoringParamsFromCarParams``, alpha 1):
+  Open Berlin's config has those values already;
+* the income-dependent marginal utility of money
+  (``IncomeDependentUtilityOfMoneyPersonScoringParameters``; ``advancedScoring``
+  is commented out in v6.4's config) and its replanning (ChangeExpBeta 1,
+  ReRoute, TimeAllocationMutator and SubtourModeChoice 0.15 each for
+  persons; ChangeExpBeta and ReRoute for the other subpopulations): set by
+  the experiments (``experiments/adaptive_innovation/run.py``); the
+  showcase runs no replanning;
+* routing: ride at car's congested times, freight at truck's, bike at its
+  own free-flow times (``BicycleTravelTime``: no gradient, surface or
+  infrastructure attributes on this network, so ``min(2.98 m/s, free
+  speed)``). MobSlim learns one travel-time table from cars and trucks
+  together (MATSim: ``separateModes``); the experiments route bike at its
+  free-flow times (``Scenario.free_speed_routed_modes``);
+* the teleportation travel-time check: no effect here (walk's routed time
+  is already above its straight line at its speed).
+
+No pt fares or tolls. Further changes to Open Berlin's config:
 
 * flow and storage capacity factors: the sample size (Open Berlin's own
   run uses the same factor for both);
-* MATSim's default queue dynamics (``trafficDynamics=queue``, FIFO links),
-  not kinematic waves and passing queues, as MobSlim's mobsims have those;
+* MATSim's default queue dynamics (``trafficDynamics=queue``) instead of
+  kinematic waves, so that the performance showcase compares like with like
+  (MATSim's Hermes has no kinematic waves; MobSlim's mobsims have them,
+  ``traffic_dynamics``, and the adaptive-innovation experiments set them
+  back); ``insertingWaitingVehiclesBeforeDrivingVehicles`` dropped: MobSlim's
+  mobsims don't have it. ``linkDynamics=PassingQ`` is kept;
 * modules of Open Berlin's code (simwrapper, annealing, counts) dropped.
 
 The network routes car, truck, freight, ride and bike; only car, truck and
@@ -60,9 +85,22 @@ def _size(sample: str) -> str:
 # Open Berlin modules that plain MATSim does not know or the showcase does not use
 DROP_MODULES = ("simwrapper", "replanningAnnealer", "counts", "informedModeChoice",
                 "advancedScoring")
-# qsim params left at MATSim's defaults (queue dynamics, FIFO links), as MobSlim's mobsims
-DROP_QSIM = ("trafficDynamics", "linkDynamics", "insertingWaitingVehiclesBeforeDrivingVehicles",
-             "numberOfThreads")
+# qsim params left at MATSim's defaults: queue dynamics for the performance showcase
+# (MATSim's Hermes has no kinematic waves), and MobSlim's mobsims don't insert waiting
+# vehicles first (linkDynamics=PassingQ is kept: they pass)
+DROP_QSIM = ("trafficDynamics", "insertingWaitingVehiclesBeforeDrivingVehicles", "numberOfThreads")
+
+# Open Berlin's Activities (v6.4, org.matsim.run.Activities): opening and
+# closing times in hours of each kind (the type without its "_<seconds>"
+# suffix); kinds not listed are always open
+OPENING_TIMES = {
+    "edu_kiga": (7, 17), "edu_primary": (7, 17), "edu_secondary": (7, 17), "edu_higher": (7, 19),
+    "edu_other": (7, 22), "work": (6, 21), "work_business": (8, 21), "personal_business": (8, 20),
+    "leisure": (9, 27), "dining": (8, 27), "shop_daily": (8, 20), "shop_other": (8, 20),
+}
+# Activities' kinds (typical duration 6 h without a suffix) and its 1-hour types
+ACTIVITY_KINDS = ("home", "other", "outside_recreation", "transport", "visit", *OPENING_TIMES, "service")
+ONE_HOUR = ("commercial_start", "commercial_end", "freight_start", "freight_end")
 
 
 def download_dir(out: Path) -> Path:
@@ -121,18 +159,24 @@ def _hms(seconds: int) -> str:
 
 def activity_params(types: set[str]) -> str:
     """Scoring parameter sets for ``types`` (stage activities excluded), as
-    Open Berlin's code makes them: the typical duration is the type's
-    suffix in seconds (``leisure_5400``); types without one (commercial and
-    freight stops) get an hour."""
+    Open Berlin's code makes them (``Activities.addScoringParams``): the
+    typical duration is the type's suffix in seconds (``leisure_5400``), 6
+    hours for a kind without one, an hour for commercial and freight stops
+    (and, here, for any other type); opening and closing times by kind
+    (:data:`OPENING_TIMES`)."""
     sets = []
     for t in sorted(types):
         if t.endswith(" interaction"):
             continue
-        m = re.search(r"_(\d+)$", t)
-        sets.append(f'\t\t\t<parameterset type="activityParams">\n'
-                    f'\t\t\t\t<param name="activityType" value="{t}"/>\n'
-                    f'\t\t\t\t<param name="typicalDuration" value="{_hms(int(m[1]) if m else 3600)}"/>\n'
-                    f'\t\t\t</parameterset>')
+        m = re.search(r"^(.*)_(\d+)$", t)
+        kind = m[1] if m else t
+        typical = int(m[2]) if m else (6 * 3600 if t in ACTIVITY_KINDS else 3600)
+        params = [("activityType", t), ("typicalDuration", _hms(typical))]
+        if kind in OPENING_TIMES:
+            start, end = OPENING_TIMES[kind]
+            params += [("openingTime", _hms(start * 3600)), ("closingTime", _hms(end * 3600))]
+        body = "".join(f'\t\t\t\t<param name="{k}" value="{v}"/>\n' for k, v in params)
+        sets.append(f'\t\t\t<parameterset type="activityParams">\n{body}\t\t\t</parameterset>')
     return "\n".join(sets)
 
 

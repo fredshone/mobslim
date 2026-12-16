@@ -39,8 +39,9 @@ controller = Controller.from_matsim_config("config.xml")
 
 A `scoringParameters` set with a `subpopulation` scores the persons whose
 `subpopulation` attribute names it, as in MATSim. Parameters MobSlim cannot
-honour are logged, or raise an error with `strict=True`. Money events
-(tolls and fares) are not modelled.
+honour are logged, or raise an error with `strict=True`. MATSim's `ptFare`
+module is not read: set [pt fares](#pt-fares) in a MobSlim config. Tolls
+are not modelled.
 
 ## MobSlim style
 
@@ -87,6 +88,67 @@ scoring:
 `mobslim check config.yaml` reports unknown activity types, modes and
 attributes before a run. `python -m mobslim.config resolved config.yaml`
 prints the config with every default filled in.
+
+## Pt fares
+
+MATSim's mode parameters already price money by distance and by day
+(`monetary_distance_rate`, `daily_monetary_constant`, times
+`marginal_utility_of_money`), and work as they do in MATSim. For fares per
+pt trip, `scoring.fares` holds named rules, in order. Each pt trip (a pt
+leg that rode at least once and arrived) pays the first rule that applies
+to it:
+
+```yaml
+scoring:
+  fare_factor: {default: 1.0, rules: [{when: age < 18, set: 0.5}]}
+  fares:
+    cap_factor: 1.5          # at most 1.5 x the day's dearest fare
+    daily_cap: null          # and at most this much a day
+    rules:
+      city:                  # zone fares, zones from a stop attribute
+        type: zones
+        zone_attribute: fareZone
+        modes: [bus, tram]
+        zone_prices:
+          - {zones: 1, price: 2.9}
+          - {zones: 2, price: 3.8}
+          - {zones: 3, price: 4.5}   # 3 zones and more
+      kelheim:               # MATSim's DistanceBasedPtFareParams (Open Kelheim)
+        type: distance
+        distance: stops_beeline
+        min_fare: 2.0
+        classes:
+          - {max_distance: 50000, intercept: 1.6, slope: 0.00017}
+          - {max_distance: .inf, intercept: 30, slope: 0.00025}
+```
+
+* **`flat`** charges `price` a trip.
+* **`distance`** charges `max(min_fare, intercept + slope · d)` (slope per
+  metre) with the first class whose `max_distance` is at least `d`. `d` is
+  the straight line from the trip's first boarding stop to its last
+  alighting stop (`stops_beeline`, as MATSim), or the distance ridden
+  (`in_vehicle`). Beyond the last class the rule does not apply.
+* **`zones`** charges the price of the row with the most zones not above the
+  number of distinct zones of the stops the trip boards and alights at.
+  A stop's zone is its `zone_attribute` in the transit schedule (MATSim
+  `stopFacility` attributes, or `TransitBuilder.stop(..., attributes=...)`).
+* **Conditions:** `modes` keeps a rule to trips whose rides are all of those
+  route modes; `zones` (with `zone_attribute`) to trips that board first and
+  alight last in those zones; a `zones` rule to trips whose stops all have
+  a zone. A trip no rule applies to is free.
+* **Caps** apply to a person's day: they pay at most `cap_factor` times
+  their dearest single fare (MATSim's `upperBoundFactor`) and at most
+  `daily_cap`.
+* **`fare_factor`** (per person, default 1) is the share a person pays, e.g.
+  a concession. It multiplies what they pay after the caps.
+
+Fares change scores only. The mobsims don't see them, and neither do the
+routers: MATSim's pt router has no money term either. Their cost is a few
+array operations when scoring. With an `EventsXMLWriter` (or any handler of
+`PersonMoney`) the controller also emits MATSim's `personMoney` events: one
+`pt fare` per trip at its arrival, one `pt fare refund` per capped person at
+the mobsim's end time. They are computed after the mobsim, so they follow
+its events in the event stream; without such a handler none are made.
 
 ## Python
 

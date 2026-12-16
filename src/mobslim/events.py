@@ -100,6 +100,17 @@ class PersonStuck(PersonEvent):
     matsim_type: ClassVar[str] = "stuckAndAbort"
 
 
+@dataclass(slots=True)
+class PersonMoney(PersonEvent):
+    """A payment (negative ``amount``) or refund, e.g. a pt fare. Emitted
+    after the mobsim, from its trajectories (see :mod:`mobslim.scoring.fares`)."""
+
+    amount: float
+    purpose: str
+    transaction_partner: str
+    matsim_type: ClassVar[str] = "personMoney"
+
+
 # -- transit. ``trip`` is a departure index,
 # ``stop`` a stop index; vehicle events carry no person.
 
@@ -178,6 +189,7 @@ EVENT_TYPES: tuple[type[Event], ...] = (
     LinkLeave,
     Teleportation,
     PersonStuck,
+    PersonMoney,
 ) + TRANSIT_EVENT_TYPES
 
 
@@ -352,6 +364,11 @@ class EventsXMLWriter(EventHandler):
         elif isinstance(event, Teleportation):
             attrs["mode"] = event.mode
             attrs["distance"] = f"{event.distance:.1f}"
+        elif isinstance(event, PersonMoney):
+            attrs["amount"] = repr(float(event.amount))
+            attrs["purpose"] = event.purpose
+            attrs["transactionPartner"] = event.transaction_partner
+            attrs["reference"] = attrs["person"]  # as MATSim's pt fares
         elif isinstance(event, PersonStuck):
             if event.mode is not None:
                 attrs["legMode"] = event.mode

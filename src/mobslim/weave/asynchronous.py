@@ -123,7 +123,7 @@ class AsyncWeave(Weave):
                      strands=1, innovation_rate=0.0, innovations=0, coverage=0.0,
                      new_plans=merged.new_plans, pruned_plans=merged.pruned,
                      best_plan_changed=merged.best_changed,
-                     stuck_all_strands=int(result.metrics["stuck"]),
+                     unfinished_all_strands=int(result.metrics["unfinished"]),
                      iteration_s=time.perf_counter() - t_start)
             state.metrics = stats = m
             self.metrics.append(m)
@@ -193,7 +193,7 @@ class AsyncWeave(Weave):
                          coverage=innovations / n if n else 0.0, new_plans=new_plans,
                          pruned_plans=pruned, best_plan_changed=float(np.mean(best_changed)),
                          dropped_observations=dropped,
-                         stuck_all_strands=int(sum(r.metrics["stuck"] for r in results)),
+                         unfinished_all_strands=int(sum(r.metrics["unfinished"] for r in results)),
                          # main process: waiting for results, merging (with the
                          # travel times), building and submitting the next jobs
                          # (of which snapshot_s: writing their snapshots)

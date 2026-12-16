@@ -254,7 +254,7 @@ class _TransitMixin:
             if trips:
                 for trip in trips:
                     if trip.load < trip.capacity:
-                        trip.load += agent.pce
+                        trip.load += agent.weight
                         self._pt_board(trip, agent)
                         return
             self.pt_waiting.setdefault(k, deque()).append(agent)
@@ -281,7 +281,7 @@ class _TransitMixin:
         r = agent.ride
         self.t_alight[r] = now
         trip.onboard.remove(agent)
-        trip.load -= agent.pce
+        trip.load -= agent.weight
         if self.on_pt_leave:
             fire(self.on_pt_leave, PersonLeavesVehicle(now, agent.index, trip.index))
         if r + 1 < agent.ride_end:  # transfer: walk to the next board stop
@@ -328,7 +328,7 @@ class _TransitMixin:
         q = self.pt_waiting.get(k)
         while q and trip.load < trip.capacity:
             agent = q.popleft()
-            trip.load += agent.pce
+            trip.load += agent.weight
             self._pt_board(trip, agent)
         time = max(self.now, self.tt.stop_departure(trip, k))
         self._push_trip(time, trip, _TransitMixin._trip_leave_stop, _LATE)
@@ -488,7 +488,7 @@ class _TransitMixin:
         q = self.pt_waiting.get(trip.visit)
         if not q:
             return False
-        return trip.load - sum(p.pce for p in trip.alight_q) < trip.capacity
+        return trip.load - sum(p.weight for p in trip.alight_q) < trip.capacity
 
     def _open(self, trip) -> None:
         trip.state = _OPENING
@@ -509,7 +509,7 @@ class _TransitMixin:
     def _next_board(self, trip) -> None:
         if self._boarders(trip):
             trip.boarding = self.pt_waiting[trip.visit].popleft()
-            trip.load += trip.boarding.pce
+            trip.load += trip.boarding.weight
             trip.board_busy = True
             trip.board_due = (self.now + trip.access, next(self.seq))
         else:

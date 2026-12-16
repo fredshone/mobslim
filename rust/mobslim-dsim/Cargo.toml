@@ -9,6 +9,11 @@ publish = false
 name = "mobslim_dsim"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# build the kernels for passing links and kinematic waves instead of the
+# default (FIFO links, queue traffic): rust/mobslim-dsim-variants
+variants = []
+
 [dependencies]
 pyo3 = { version = "0.23", features = ["extension-module"] }
 numpy = "0.23"

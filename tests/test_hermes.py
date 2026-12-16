@@ -380,7 +380,7 @@ def test_controller_learns_with_hermes(equil_scenario):
     m = result.metrics
     assert m[-1]["score_best"] > m[0]["score_executed"]
     assert m[-1]["car_travel_time"] < m[0]["car_travel_time"]
-    assert all(row["stuck"] == 0 for row in m)
+    assert all(row["unfinished"] == 0 for row in m)
 
 
 def test_backend_selection(monkeypatch):

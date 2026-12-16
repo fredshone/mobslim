@@ -84,6 +84,7 @@ class ScoringParams:
     early_departure: float = 0.0  # util / hour before earliest_end_time / minimal_duration
     waiting: float = 0.0  # util / hour at an activity outside its opening times
     marginal_utility_of_money: float = 1.0
+    fare_factor: float = 1.0  # share of pt fares paid (see mobslim.scoring.fares)
 
     def activity(self, act_type: str) -> ActivityParams:
         params = self.activities.get(act_type, self.default_activity)
@@ -100,7 +101,7 @@ class ScoringParams:
 SCALAR_FIELDS: tuple[str, ...] = (
     "performing", "stuck_penalty", "day_length", "marginal_utility_of_waiting_pt",
     "utility_of_line_switch", "late_arrival", "early_departure", "waiting",
-    "marginal_utility_of_money",
+    "marginal_utility_of_money", "fare_factor",
 )
 MODE_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(ModeParams))
 # numeric ActivityParams fields (zero_utility is per set only)

@@ -1,7 +1,9 @@
 """Readers for MATSim ``transitSchedule`` (v1/v2) and ``vehicleDefinitions``
 (v1/v2) files. ``.gz`` is allowed. Schedules are streamed with ``iterparse``.
 
-Ignored for now: ``attributes``, ``chainedDepartures`` and stop areas.
+Stop attributes are read (as strings, see
+:attr:`~mobslim.transit.schedule.TransitSchedule.stop_attributes`); other
+``attributes``, ``chainedDepartures`` and stop areas are ignored for now.
 """
 
 import gzip
@@ -50,8 +52,11 @@ def read_transit_schedule_xml(path, network: Network) -> TransitSchedule:
                     line = el.get("id")
                 continue
             if tag == "stopFacility":
+                attrs = _child(el, "attributes")
                 stops.append((el.get("id"), float(el.get("x")), float(el.get("y")),
-                              el.get("linkRefId"), el.get("isBlocking") == "true"))
+                              el.get("linkRefId"), el.get("isBlocking") == "true",
+                              {} if attrs is None else {a.get("name"): (a.text or "").strip()
+                                                        for a in _children(attrs, "attribute")}))
                 el.clear()
             elif tag == "relation":
                 transfers.append((el.get("fromStop"), el.get("toStop"),

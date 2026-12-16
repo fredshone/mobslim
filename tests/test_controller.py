@@ -25,7 +25,7 @@ def test_equil_learns(equil_scenario):
     assert len(m) == 15
     assert m[-1]["score_best"] > m[0]["score_executed"]
     assert m[-1]["car_travel_time"] < m[0]["car_travel_time"]
-    assert all(row["stuck"] == 0 for row in m)
+    assert all(row["unfinished"] == 0 for row in m)
     assert all(len(p.plans) <= 5 for p in result.scenario.population)
     assert not np.isnan(result.scenario.population.selected_scores()).any()
 
@@ -145,3 +145,50 @@ def test_time_mutation_around_initial_end_times_does_not_drift(equil_scenario, l
 
     assert spread(True) <= 600
     assert spread(False) > 600
+
+
+def test_unfinished_plans_are_split_into_selected_and_innovating():
+    from mobslim.metrics import unfinished_metrics
+
+    unfinished = np.array([True, False, False, False, True, True])
+    new = np.array([False, False, False, False, True, False])
+    m = unfinished_metrics(unfinished, new)
+    assert m["unfinished"] == 3
+    assert m["unfinished_selected_share"] == pytest.approx(2 / 5)
+    assert m["unfinished_innovating_share"] == 1.0
+    m = unfinished_metrics(unfinished)  # no new plans known: all selected
+    assert m["unfinished_selected_share"] == 0.5 and m["unfinished_innovating_share"] == 0.0
+
+
+def test_progress_logger_warns_about_unfinished_selected_plans(caplog):
+    from mobslim.listeners import IterationState, ProgressLogger
+
+    def state(selected, innovating):
+        st = IterationState(3, False, None)
+        st.metrics = {"iteration": 3, "score_executed": 1.0, "score_best": 1.0, "unfinished": 5,
+                      "unfinished_selected_share": selected, "unfinished_innovating_share": innovating}
+        return st
+
+    log = ProgressLogger(unfinished_warning=0.01)
+    with caplog.at_level("INFO", logger="mobslim"):
+        log.on_iteration_end(state(0.005, 0.5))  # innovations failing alone: no warning
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        log.on_iteration_end(state(0.02, 0.5))
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "2.0% of selected plans" in warnings[0] and "50.0%" in warnings[0]
+
+
+def test_new_plans_are_counted_as_innovating(monkeypatch, equil_scenario):
+    import mobslim.controller as controller
+
+    seen = []
+    real = controller.iteration_metrics
+
+    def spy(it, population, trajectories, new_plans=None, **kw):
+        seen.append(None if new_plans is None else int(new_plans.sum()))
+        return real(it, population, trajectories, new_plans, **kw)
+
+    monkeypatch.setattr(controller, "iteration_metrics", spy)
+    Controller(equil_scenario, params=ControllerParams(iterations=4)).run()
+    assert seen[0] is None  # iteration 0: nothing new
+    assert all(n > 0 for n in seen[1:])  # replanning makes new plans each iteration

@@ -306,6 +306,10 @@ def trip_stats(metrics: dict, modes: Sequence[str]) -> dict:
     return out
 
 
+# A policy's stop, copied into ``final_summary.json`` (whichever it has).
+STOP_FIELDS = ("phase", "select_start", "stopped_at", "stop_reason")
+
+
 class InnovationStatsListener(ControllerListener):
     """Records gain, drift, scores, mode shares and timings every iteration.
 
@@ -321,7 +325,8 @@ class InnovationStatsListener(ControllerListener):
       and its mean over the last ``final_window`` iterations;
     * ``final_summary.json``: the last iteration's and the last
       ``final_window`` iterations' mean executed score and mode shares (and
-      the window's mean trip duration and distance).
+      the window's mean trip duration and distance), and under ``stop`` the
+      policy's :data:`STOP_FIELDS`, e.g. which test ended the run.
 
     Each metrics row also has the mean trip duration and distance, per mode
     and over all modes (:func:`trip_stats`).
@@ -435,7 +440,9 @@ class InnovationStatsListener(ControllerListener):
         self._prev_tt = None if tt is None else np.array(tt, copy=True)
         row["score_exec_mean"] = m.get("score_executed", np.nan)
         row["score_best_mean"] = m.get("score_best", np.nan)
-        row["stuck"] = m.get("stuck", 0)
+        row["unfinished"] = m.get("unfinished", 0)
+        row["unfinished_selected_share"] = m.get("unfinished_selected_share", np.nan)
+        row["unfinished_innovating_share"] = m.get("unfinished_innovating_share", np.nan)
         shares = mode_shares(m, self.modes)
         for mode, v in shares.items():
             row[f"mode_share_{mode}"] = v
@@ -525,6 +532,9 @@ class InnovationStatsListener(ControllerListener):
             "window": len(self._scores),
             "wall_s": time.perf_counter() - self.started,
         }
+        stop = {k: getattr(self.policy, k) for k in STOP_FIELDS if hasattr(self.policy, k)}
+        if stop:
+            summary["stop"] = stop
         (self.output_dir / "final_summary.json").write_text(json.dumps(summary, indent=1))
 
 

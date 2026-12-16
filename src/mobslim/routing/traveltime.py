@@ -12,7 +12,7 @@ and that is cheap to send to worker processes or a compiled router.
 import logging
 from array import array
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Mapping, Optional, Union
 
 import numpy as np
 
@@ -302,6 +302,52 @@ class TravelTimeTable:
         if other.times.shape != self.times.shape or other.bin_size != self.bin_size:
             raise ValueError("Can only blend tables with the same shape and bin size.")
         return TravelTimeTable((1 - weight) * self.times + weight * other.times, self.bin_size)
+
+
+@dataclass(frozen=True, eq=False)
+class ModeTravelTimes:
+    """Learned travel times per mode (MATSim's ``separateModes``): ``tables``
+    maps a *source* mode to the times its vehicles took; ``sources`` maps a
+    routed mode to the source whose times it is routed at (e.g. ``ride`` ->
+    ``car``). A network mode not in ``sources`` routes at its free-flow
+    times (MATSim's modes not in ``analyzedModes``).
+
+    As a :class:`TravelTime` itself (``link_travel_time``, ``times``, ...)
+    it is ``default``'s table: the first source's (listeners and reports
+    that want one table)."""
+
+    tables: Mapping[str, "TravelTimeTable"]
+    sources: Mapping[str, str]
+
+    def __post_init__(self):
+        missing = sorted(set(self.sources.values()) - set(self.tables))
+        if missing:
+            raise ValueError(f"No travel times for source mode(s) {missing}.")
+        if not self.tables:
+            raise ValueError("ModeTravelTimes needs at least one table.")
+
+    @property
+    def default(self) -> "TravelTimeTable":
+        return next(iter(self.tables.values()))
+
+    def for_mode(self, mode: str) -> Optional["TravelTimeTable"]:
+        """``mode``'s learned table (``None``: it routes at free flow)."""
+        source = self.sources.get(mode)
+        return None if source is None else self.tables[source]
+
+    @property
+    def times(self) -> np.ndarray:
+        return self.default.times
+
+    @property
+    def bin_size(self):
+        return self.default.bin_size
+
+    def link_travel_time(self, link: int, time: float) -> float:
+        return self.default.link_travel_time(link, time)
+
+    def link_travel_times(self, time: float) -> tuple[float, ...]:
+        return self.default.link_travel_times(time)
 
 
 class TravelTimeCollector(EventHandler):

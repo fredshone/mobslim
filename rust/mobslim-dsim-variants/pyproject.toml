@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "mobslim-dsim-variants"
+version = "0.1.0"
+description = "Compiled kernels for mobslim's DSim with passing links or kinematic waves (rust/mobslim-dsim's source, built with its `variants` feature)"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.0"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "mobslim_dsim_variants._kernel"
+
+[tool.uv]
+# rebuild when the Rust sources change (they are mobslim-dsim's)
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "../mobslim-dsim/src/**/*.rs" },
+              { file = "../shared/*.rs" }]  # shared sources (`#[path]` modules)

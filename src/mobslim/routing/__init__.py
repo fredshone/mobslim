@@ -21,6 +21,7 @@ from mobslim.routing.teleport import (
 )
 from mobslim.routing.traveltime import (
     FreeSpeedTravelTime,
+    ModeTravelTimes,
     TravelTimeCollector,
     TravelTimeTable,
     travel_time_table,
@@ -36,6 +37,7 @@ __all__ = [
     "route_many_to_links",
     "rust_router_available",
     "FreeSpeedTravelTime",
+    "ModeTravelTimes",
     "NoRouteError",
     "Router",
     "RouterFactory",

@@ -37,6 +37,7 @@ jobs:
         with:
           workspaces: |
             rust/mobslim-dsim
+            rust/mobslim-dsim-variants
             rust/mobslim-hermes
             rust/mobslim-io
             rust/mobslim-psim

@@ -198,7 +198,7 @@ class _TransitRun:
             if trips:
                 for trip in trips:
                     if trip.load < trip.capacity:
-                        trip.load += agent.pce
+                        trip.load += agent.weight
                         self._board(trip, agent)
                         return
             self.waiting.setdefault(k, deque()).append(agent)
@@ -224,7 +224,7 @@ class _TransitRun:
         r = agent.ride
         self.t_alight[r] = now
         trip.onboard.remove(agent)
-        trip.load -= agent.pce
+        trip.load -= agent.weight
         if self.on_leave:
             _fire(self.on_leave, PersonLeavesVehicle(now, agent.index, trip.index))
         if r + 1 < agent.ride_end:
@@ -301,7 +301,7 @@ class _TransitRun:
         q = self.waiting.get(k)
         while q and trip.load < trip.capacity:
             agent = q.popleft()
-            trip.load += agent.pce
+            trip.load += agent.weight
             self._board(trip, agent)
         trip.token += 1
         t = max(self.run.now, self.tables.stop_departure(trip, k))
@@ -362,7 +362,7 @@ class _TransitRun:
         q = self.waiting.get(trip.visit)
         if not q:
             return False
-        return trip.load - sum(p.pce for p in trip.alight_q) < trip.capacity
+        return trip.load - sum(p.weight for p in trip.alight_q) < trip.capacity
 
     def _open(self, trip) -> None:
         trip.state = _OPENING
@@ -394,7 +394,7 @@ class _TransitRun:
     def _next_board(self, trip) -> None:
         if self._boarders(trip):
             agent = self.waiting[trip.visit].popleft()
-            trip.load += agent.pce
+            trip.load += agent.weight
             trip.board_busy = True
             trip.boarding = agent
             self.run.schedule(self.run.now + trip.access, BOARD_DONE, trip)

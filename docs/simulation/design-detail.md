@@ -64,8 +64,9 @@ run, whatever the number of threads.
 * `buffer_in_storage=False`: cars waiting at a junction free their link's
   space, as in matsim-rust. By default they still fill it.
 * Differs from matsim-rust: other random numbers, results independent of
-  the split, teleports take at least 1 s, no kinematic waves, no
-  within-day rerouting.
+  the split, teleports take at least 1 s, no within-day rerouting.
+* With `link_dynamics: passing`, a link waiting for its first car to be
+  ready wakes early for a faster car that overtakes it.
 
 ## Shared rules
 
@@ -75,6 +76,91 @@ run, whatever the number of threads.
 * `stuck_time` pushes a blocked car on: QSim and AgentSim exactly, HermesSim
   and PSim at the next second, DSim after it has *exceeded* it (10 s waits
   11). The config default is 11 s, MATSim's 10 plus its one-second step.
+
+## Vehicles, passing and walks
+
+* **Each leg drives its own vehicle.** It takes the mode's passenger car
+  equivalents and maximum speed (MATSim's vehicle types, read from a
+  config's `vehicles` file), or the person's own (`vehicleTypes` person
+  attribute). One plan can drive a car, then a truck. On a link a vehicle
+  takes `min(link free speed, its maximum speed)`. Routing uses the mode's
+  speed, not the person's.
+* **`link_dynamics: passing`** is MATSim's PassingQ. A link lets out the
+  vehicle with the earliest exit time first, so a car overtakes a slow
+  truck. The default, `fifo`, keeps entry order. QSim, HermesSim, PSim and
+  DSim have both; AgentSim only moves the car at the front of a link, so it
+  refuses `passing`. A config's `qsim.linkDynamics: PassingQ` sets it.
+  HermesSim compiles a separate kernel for each case, so FIFO runs without
+  speed caps pay nothing. On a 150,000-person grid, passing costs about 35%
+  more time, and capping a fifth of the vehicles about 10%.
+* **Walks to and from the network** (`Scenario.access_egress_mode`;
+  MATSim's `routing.accessEgressType: accessEgressModeToLink`): a leg on the
+  network starts with a walk from the activity's coordinates to the nearest
+  point of its link. It ends with a walk from the next activity's link to
+  that activity. Both walks use the walk mode's beeline factor and speed,
+  rounded down to whole seconds, as MATSim's router does. Network modes
+  that are teleported along their routes walk too. The events are MATSim's:
+  walk, `car interaction`, the car's leg, `car interaction`, walk.
+  * In the trajectories, a leg's departure and arrival are door to door.
+    Its distance is the vehicle's. Its experienced leg carries the walks'
+    time and distance (`ExperiencedLeg.walk`), and scoring charges them at
+    the walk mode's rates (see [scoring](../scoring/index.md)).
+  * Differs from MATSim: an `interaction` activity takes no time, even with
+    junction delays.
+  * A person still walking from the network when `end_time` ends the run
+    has no arrival, so the trajectories do not count their route's last
+    link in link travel times. The compiled mobsims' in-run sums do.
+* **No seepage.** MATSim's `SeepageQ` is not implemented; configs that use
+  it are reported as unsupported.
+
+## Kinematic waves
+
+`traffic_dynamics: kinematic_waves` is MATSim's `qsim.trafficDynamics:
+kinematicWaves` (which a MATSim config sets). The default, `queue`, frees a
+leaving car's space at the back of its link at once. With kinematic waves:
+
+* **Space comes back as a hole.** When a car leaves a link, the space it
+  frees travels back to the link's upstream end at 15 km/h, and only then
+  takes another car: on a 75 m link, 18 s later. In a jam, a queue's back
+  end moves up as a wave, not all at once.
+* **Inflow capacity.** A link takes cars from upstream at most at its
+  capacity from the fundamental diagram: `flow_capacity_factor * lanes /
+  effective_cell_size / (1 / 15 km/h + 1 / free speed)` cars a second,
+  about 1,540 an hour per lane at 50 km/h (MATSim's `INFLOW_FROM_FDIAG`, its
+  default; its deprecated settings are reported as unsupported). As in
+  MATSim, the allowance refills continuously up to one second's worth, a
+  car enters while it is positive, and the car's PCE is then taken off: at
+  0.4 cars a second, cars enter at seconds 0, 2, 5, 7, 10.
+* **Storage** is at least the link's flow over its free-speed and hole
+  times, so that holes never restrict its flow (as MATSim's).
+* **Departures** need storage only (holes back included), not inflow
+  capacity. In MATSim they need neither: they go straight into a link's
+  buffer. A car forced on after `stuck_time` takes both.
+
+Where each mobsim makes and frees a hole:
+
+| Mobsim | A hole starts | The space is used again |
+|---|---|---|
+| QSim (continuous time) | when the car leaves the link | exactly the hole time later |
+| QSim (whole seconds), HermesSim | when the car leaves the link | the hole time later, rounded as link times are (`rounding`) |
+| PSim | when the car leaves the link | the hole time later, at least a second |
+| DSim | where the space is freed: crossing the node, or entering the buffer with `buffer_in_storage=False` (MATSim's place) | the hole time later, at least a tick |
+| AgentSim | refuses `kinematic_waves` | |
+
+MATSim releases a hole after the step in which its time has passed, and
+moves nodes before links, so its holes take one or two seconds longer than
+the hole time. MobSlim's take the hole time, without MATSim's step lags, as
+its queue model frees space without them.
+
+**Cost.** Each mobsim keeps a link's holes in arrival order, and HermesSim
+compiles a separate kernel for kinematic waves, so queue runs pay nothing
+(their kernel is unchanged, within 3% on a 26,000-link grid). With kinematic
+waves, a link's state takes two cache lines instead of one. Its holes go
+into a ring in one shared arena, and are released only when the link looks
+full or the ring is (storage in use is kept as the PCE ever entered less
+the PCE of released holes: both only grow, so a late release cannot change
+a decision). On a 104,000-person, 26,000-link grid, HermesSim with kinematic
+waves takes 21–32% longer than with the queue model.
 
 ## Choosing the clock
 
@@ -142,7 +228,8 @@ links of 10.5 s each, leaving at 100 s:
     its vehicle types (`vehicleTypes`: `light8t`, 2 PCE, and so on); mobslim
     reads them from MATSim configs. Charging every truck the mode's 3.5 PCE
     gave 2,106 and 110 minutes: at 1% one truck holds a link's flow for
-    minutes. The types' maximum speeds are not simulated.
+    minutes. These runs did not yet cap the types' maximum speeds; the
+    mobsims now do.
   * **MATSim's Hermes is not its QSim here.** It gives 1,548 and 93 minutes.
     Hermes charges a vehicle entering a link at most the link's storage, but
     gives back its full size when it leaves: at 1% a car is 100 storage units

@@ -72,7 +72,15 @@ class ControllerListener:
 
 
 class ProgressLogger(ControllerListener):
-    """Logs one line per iteration to the ``mobslim`` logger."""
+    """Logs one line per iteration to the ``mobslim`` logger, and a warning
+    when more than ``unfinished_warning`` of the selected plans (those run
+    again, not innovations) were unfinished when the simulation ended: a
+    sign of a badly set up scenario (end time, stuck time, capacities) or of
+    plans that have not been optimised well. New plans are reported apart,
+    as innovations that fail are expected while exploring."""
+
+    def __init__(self, unfinished_warning: float = 0.01):
+        self.unfinished_warning = unfinished_warning
 
     def on_iteration_end(self, state: IterationState) -> None:
         m = state.metrics
@@ -80,9 +88,16 @@ class ProgressLogger(ControllerListener):
             f"{k[:-12]} tt={m[k]:.0f}s" for k in m if k.endswith("_travel_time")
         )
         logger.info(
-            "it %d: score executed=%.3f best=%.3f stuck=%d %s",
-            m["iteration"], m["score_executed"], m["score_best"], m["stuck"], legs,
+            "it %d: score executed=%.3f best=%.3f unfinished=%d %s",
+            m["iteration"], m["score_executed"], m["score_best"], m.get("unfinished", 0), legs,
         )
+        selected = m.get("unfinished_selected_share", 0.0)
+        if selected > self.unfinished_warning:
+            logger.warning(
+                "it %d: %.1f%% of selected plans unfinished at the end of the simulation "
+                "(%.1f%% of innovating plans); check the end time, stuck time and capacities",
+                m["iteration"], 100 * selected, 100 * m.get("unfinished_innovating_share", 0.0),
+            )
 
 
 class MetricsCSVWriter(ControllerListener):

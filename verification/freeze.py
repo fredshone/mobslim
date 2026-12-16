@@ -70,8 +70,9 @@ def freeze(names=None) -> list[Path]:
                 shutil.copy(src, out / filename)
                 cfg.set(module, param, filename)
         cfg.set("plans", "inputPlansFile", "output_plans.xml.gz")
-        for f in ("output_events.xml.gz", "output_plans.xml.gz"):
-            shutil.copy(matsim_dir / f, out / f)
+        for f in ("output_events.xml.gz", "output_plans.xml.gz", "output_experienced_plans.xml.gz"):
+            if (matsim_dir / f).exists() or f != "output_experienced_plans.xml.gz":
+                shutil.copy(matsim_dir / f, out / f)
         _write_relative(cfg, out / "config.xml")
 
         expected = {"case": name, "transit_walk": l2.transit_walk, "vehicles": list(l2.vehicles),

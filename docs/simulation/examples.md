@@ -57,6 +57,8 @@ sim = QSim(QSimParams(
     stuck_time=10.0,              # s before a blocked car is pushed on (inf: never)
     end_time=30 * 3600,           # stop the day here (None: when everyone is done)
     effective_cell_size=7.5,      # m of road per car
+    link_dynamics="fifo",         # or "passing", MATSim's PassingQ (not AgentSim)
+    traffic_dynamics="queue",     # or "kinematic_waves", MATSim's (not AgentSim)
 ))
 ```
 
@@ -172,6 +174,8 @@ mobsim:
   continuous_time: false     # left out: the mobsim's own clock
   junction_delays: true
   rounding: down
+  link_dynamics: passing     # fifo (the default) or passing (MATSim's PassingQ)
+  traffic_dynamics: kinematic_waves  # queue (the default) or MATSim's kinematic waves
   psim_threads: 8            # per-mobsim options carry its name:
                              # hermes_backend, agentsim_blocked, psim_backend,
                              # psim_partitioner, dsim_threads, dsim_partitioner,

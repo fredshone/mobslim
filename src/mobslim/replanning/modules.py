@@ -16,7 +16,7 @@ Two forms of the same module:
 """
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from random import Random
 from typing import Optional, Protocol, Sequence, runtime_checkable
 
@@ -425,72 +425,150 @@ class ChangeTripMode:
 
 # --------------------------------------------------------- subtour mode choice
 
-def subtours(locations: Sequence) -> list[tuple[int, int]]:
-    """The closed subtours of a plan whose activities are at ``locations``
-    (one hashable per activity), as MATSim's
-    ``TripStructureUtils.getSubtoursFromTrips``: trip ``i`` goes from
-    ``locations[i]`` to ``locations[i + 1]``; a trip whose destination is the
-    origin of an earlier, not yet closed trip closes the subtour of the trips
-    from there to it. Each subtour is ``(first, end)``: trips ``first ..
-    end - 1``, including any subtours nested in it. In the order they close
-    (inner before outer). Trips that close no subtour are left out (MATSim's
-    unclosed root subtour, which ``fromSpecifiedModesToSpecifiedModes``
-    skips)."""
+# MATSim's SubtourModeChoice.Behavior values (fromAllModesToSpecifiedModes,
+# deprecated in MATSim, is not supported)
+BETWEEN_ALL = "betweenAllAndFewerConstraints"
+FROM_SPECIFIED = "fromSpecifiedModesToSpecifiedModes"
+SUBTOUR_BEHAVIORS = (BETWEEN_ALL, FROM_SPECIFIED)
+
+
+@dataclass(eq=False)
+class Subtour:
+    """Trips ``first .. end - 1`` of a plan (with any subtours nested in
+    them); ``closed``: they start and end at the same location (else the
+    plan's open root); ``parent``: the smallest subtour containing it
+    (``None``: a top-level subtour). As MATSim's ``TripStructureUtils.Subtour``."""
+
+    first: int
+    end: int
+    closed: bool
+    parent: Optional["Subtour"] = None
+
+
+def subtour_tree(locations: Sequence) -> list[Subtour]:
+    """The subtours of a plan whose activities are at ``locations`` (one
+    hashable per activity), as MATSim's ``TripStructureUtils.getSubtoursFromTrips``:
+    trip ``i`` goes from ``locations[i]`` to ``locations[i + 1]``; a trip
+    whose destination is the origin of an earlier trip not yet in a closed
+    subtour closes the subtour from there to it. In the order they close
+    (inner before outer); if some trips close no subtour (an open plan), the
+    open root (all trips, ``closed=False``) comes last. Each subtour's
+    ``parent`` is the first later one that encloses it."""
     origins: list = []
-    out = []
-    for i in range(len(locations) - 1):
+    out: list[Subtour] = []
+    n = max(len(locations) - 1, 0)
+    in_closed = [False] * n
+
+    def add(new: Subtour) -> None:
+        for s in out:
+            if s.parent is None and s.first >= new.first:
+                s.parent = new
+        out.append(new)
+
+    for i in range(n):
         origins.append(locations[i])
         dest = locations[i + 1]
         for k in range(len(origins) - 1, -1, -1):  # lastIndexOf
             if origins[k] is not None and origins[k] == dest:
-                out.append((k, i + 1))
                 for j in range(k, i + 1):
                     origins[j] = None  # visited inside a closed subtour: no anchor
+                    in_closed[j] = True
+                add(Subtour(k, i + 1, True))
                 break
+    if not all(in_closed):
+        add(Subtour(0, n, False))
     return out
+
+
+def subtours(locations: Sequence) -> list[tuple[int, int]]:
+    """The closed subtours of :func:`subtour_tree` as ``(first, end)``, in
+    the order they close."""
+    return [(s.first, s.end) for s in subtour_tree(locations) if s.closed]
 
 
 def subtour_choice_set(locations: Sequence, trip_modes: Sequence[str], modes: Sequence[str],
                        chain_based: Sequence[str], permissible: Sequence[str],
-                       single_trip_modes: Optional[Sequence[str]] = None) -> list:
-    """MATSim's ``ChooseRandomLegModeForSubtour.determineChoiceSet`` with
-    ``behavior = fromSpecifiedModesToSpecifiedModes``: ``[(first, end,
-    mode)]``, every closed subtour (see :func:`subtours`) whose trips all use
-    one of ``modes``, with each mode it may switch to.
+                       single_trip_modes: Optional[Sequence[str]] = None,
+                       behavior: str = "betweenAllAndFewerConstraints") -> list:
+    """MATSim's ``ChooseRandomLegModeForSubtour.determineChoiceSet``:
+    ``[(first, end, mode)]``, each subtour that may switch with each mode it
+    may switch to (see :func:`_choice_set`)."""
+    return [(s.first, s.end, m) for s, m in _choice_set(
+        locations, trip_modes, modes, chain_based, permissible, single_trip_modes, behavior)[0]]
+
+
+def _mixed(tree, s, trip_modes, chain_based) -> bool:
+    """Whether subtour ``s`` (not the whole plan) mixes a chain-based mode
+    with another among the trips outside its nested subtours."""
+    if s.first == 0 and s.end == len(trip_modes):
+        return False
+    nested = set()
+    for c in tree:
+        if c.parent is s:
+            nested.update(range(c.first, c.end))
+    own = {trip_modes[t] for t in range(s.first, s.end) if t not in nested}
+    return len(own) > 1 and bool(own & set(chain_based))
+
+
+def _choice_set(locations, trip_modes, modes, chain_based, permissible, single_trip_modes,
+                behavior, skip_mixed: bool = False):
+    """``([(Subtour, mode)], subtours)``. The subtours are those of
+    :func:`subtour_tree`; with ``betweenAllAndFewerConstraints``, also the
+    whole plan, first and without children or parent, if no subtour covers
+    every trip. A subtour is skipped if a trip uses a mode not in ``modes``,
+    and (``fromSpecifiedModesToSpecifiedModes``) if it is not closed.
 
     A subtour may switch only if it does not move a chain-based vehicle
-    (each chain-based mode it uses leaves from where it last arrives). It may
-    switch to any ``permissible`` mode other than its first trip's, a
-    chain-based one only if that vehicle is at the subtour's start: at the
-    first activity's location, or where the last trip with that mode before
-    the subtour ended. A one-trip subtour tests ``single_trip_modes``
-    (default: ``chain_based``) for that instead.
+    (each chain-based mode it uses leaves from where it last arrives), or
+    (``betweenAllAndFewerConstraints``) if it is top-level. It may switch to
+    any ``permissible`` mode, a chain-based one only if that vehicle is at
+    the subtour's start: at the first activity's location, or where the
+    last trip with that mode before the subtour ended (a one-trip subtour
+    tests ``single_trip_modes``, default ``chain_based``). Excluded:
+    ``betweenAllAndFewerConstraints``, a mode every trip of the subtour
+    already uses; ``fromSpecifiedModesToSpecifiedModes``, its first trip's mode.
     """
+    if behavior not in SUBTOUR_BEHAVIORS:
+        raise ValueError(f"behavior must be one of {SUBTOUR_BEHAVIORS}, got {behavior!r}.")
+    between = behavior == BETWEEN_ALL
     single = chain_based if single_trip_modes is None else single_trip_modes
     chain = set(chain_based)
     home = locations[0]
     known = set(modes)
+    n = len(trip_modes)
+    tree = subtour_tree(locations)
+    candidates = list(tree)
+    if between and n and not any(s.first == 0 and s.end == n for s in tree):
+        candidates.insert(0, Subtour(0, n, False))  # the whole plan (MATSim's unclosed root)
     out = []
-    for first, end in subtours(locations):
-        trips = range(first, end)
+    for s in candidates:
+        if not s.closed and not between:
+            continue
+        trips = range(s.first, s.end)
         if any(trip_modes[t] not in known for t in trips):
             continue
-        start = locations[first]
+        if between and skip_mixed and _mixed(tree, s, trip_modes, chain_based):
+            continue
+        start = locations[s.first]
         usable_chain = set()
-        for m in (single if end - first == 1 else chain_based):
+        for m in (single if s.end - s.first == 1 else chain_based):
             vehicle = home
-            for t in range(first - 1, -1, -1):
+            for t in range(s.first - 1, -1, -1):
                 if trip_modes[t] == m:
                     vehicle = locations[t + 1]
                     break
             if vehicle == start:
                 usable_chain.add(m)
         usable = []
-        if _mass_conserving(locations, trip_modes, first, end, chain_based):
+        if (_mass_conserving(locations, trip_modes, s.first, s.end, chain_based)
+                or (between and s.parent is None)):
             usable = [m for m in permissible if m not in chain or m in usable_chain]
-        current = trip_modes[first]
-        out.extend((first, end, m) for m in usable if m != current)
-    return out
+        if between:
+            usable = [m for m in usable if not all(trip_modes[t] == m for t in trips)]
+        else:
+            usable = [m for m in usable if m != trip_modes[s.first]]
+        out.extend((s, m) for m in usable)
+    return out, tree
 
 
 def _mass_conserving(locations, trip_modes, first: int, end: int, chain_based) -> bool:
@@ -503,12 +581,22 @@ def _mass_conserving(locations, trip_modes, first: int, end: int, chain_based) -
 
 
 class SubtourModeChoice:
-    """MATSim's ``SubtourModeChoice`` (``ChooseRandomLegModeForSubtour``,
-    behaviour ``fromSpecifiedModesToSpecifiedModes``): pick one closed
-    subtour and one mode it may switch to (see :func:`subtour_choice_set`),
-    uniformly among all such pairs, and set every trip of the subtour that
-    uses one of ``modes`` to it. Routes of changed legs are dropped; put
-    :class:`Reroute` after it.
+    """MATSim's ``SubtourModeChoice`` (``ChooseRandomLegModeForSubtour``):
+    pick one subtour and one mode it may switch to (see :func:`_choice_set`),
+    uniformly among all such pairs, and set every trip of the subtour to it.
+    Routes of changed legs are dropped; put :class:`Reroute` after it.
+
+    ``behavior`` (MATSim's ``subtourModeChoice.behavior``):
+    ``"betweenAllAndFewerConstraints"`` (the default here; MATSim's default
+    is the other) also switches open plans and the whole day at once, lets
+    top-level subtours move a chain-based vehicle, and excludes only a mode
+    every trip of the subtour already uses. As MATSim, it raises
+    ``ValueError`` if the subtour it switches mixes a chain-based mode with
+    another among the trips outside its nested subtours (and is not the
+    whole plan): it could never switch back to that. ``on_mixed="skip"``
+    leaves such subtours out of the choice set instead.
+    ``"fromSpecifiedModesToSpecifiedModes"``: closed subtours only, vehicles
+    never moved, the first trip's mode excluded.
 
     An activity's location is its coordinates, else its link, else its node
     (MATSim: its facility, else its link). With
@@ -525,7 +613,14 @@ class SubtourModeChoice:
     def __init__(self, modes: Sequence[str], chain_based_modes: Sequence[str] = ("car",),
                  consider_car_availability: bool = False, proba_single_trip: float = 0.0,
                  car_mode: str = "car", availability_attribute: Optional[str] = None,
-                 single_trip_subtour_modes: Optional[Sequence[str]] = None):
+                 single_trip_subtour_modes: Optional[Sequence[str]] = None,
+                 behavior: str = BETWEEN_ALL, on_mixed: str = "raise"):
+        if behavior not in SUBTOUR_BEHAVIORS:
+            raise ValueError(f"behavior must be one of {SUBTOUR_BEHAVIORS}, got {behavior!r}.")
+        if on_mixed not in ("raise", "skip"):
+            raise ValueError(f"on_mixed must be 'raise' or 'skip', got {on_mixed!r}.")
+        self.behavior = behavior
+        self.on_mixed = on_mixed
         if len(modes) < 2:
             raise ValueError("SubtourModeChoice needs at least two modes.")
         if not 0 <= proba_single_trip <= 1:
@@ -563,13 +658,21 @@ class SubtourModeChoice:
             out = list(trip_modes)
             out[t] = others[min(int(u_mode * len(others)), len(others) - 1)]
             return out
-        choices = subtour_choice_set(locations, trip_modes, self.modes, self.chain_based_modes,
-                                     self._permissible(no_car), self.single_trip_subtour_modes)
+        choices, tree = _choice_set(locations, trip_modes, self.modes, self.chain_based_modes,
+                                    self._permissible(no_car), self.single_trip_subtour_modes,
+                                    self.behavior, self.on_mixed == "skip")
         if not choices:
             return None
-        first, end, mode = choices[min(int(u_pick * len(choices)), len(choices) - 1)]
+        s, mode = choices[min(int(u_pick * len(choices)), len(choices) - 1)]
+        if self.behavior == BETWEEN_ALL and _mixed(tree, s, trip_modes, self.chain_based_modes):
+            own = {trip_modes[t] for t in range(s.first, s.end)}
+            raise ValueError(
+                f"Subtour of trips {s.first}..{s.end - 1} mixes chain-based and other modes "
+                f"({', '.join(sorted(own))}): subtour mode choice could never switch back to "
+                "this (as MATSim, which raises). Adjust the plans, use on_mixed='skip', or "
+                "behavior 'fromSpecifiedModesToSpecifiedModes'.")
         out = list(trip_modes)
-        for t in range(first, end):
+        for t in range(s.first, s.end):
             if out[t] in self.modes:
                 out[t] = mode
         return out

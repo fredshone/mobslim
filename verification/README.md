@@ -29,6 +29,21 @@ use (`mvn package`) against `org.matsim:matsim:2025.0`. Scenarios are read from
 checkout. L1 and L2 take a few minutes; L3 (3 cases x 5 seeds x 51 iterations
 per side) about half an hour, almost all of it MATSim.
 
+**Which MATSim scores.** A plan's score in MATSim's `output_plans` (and
+`scorestats`) may be averaged over iterations: the learning rate, and from
+`fractionOfIterationsToStartScoreMSA` the mean of the plan's executions.
+mobslim's score of one executed day compares with MATSim's
+`output_experienced_plans` (one execution, the last iteration's), which the
+cases ask MATSim to write (`scoring.writeExperiencedPlans=true`); a run of
+one iteration with learning rate 1 may use `output_plans`, where the two are
+the same (`runner.matsim_experienced_scores` checks). L3's score curves are
+plan scores on both sides, mobslim averaging them as MATSim does
+(`ControllerParams.score_msa_start` from the config); its final experienced
+score compares the two last iterations' executions. The published outputs
+of Open Kelheim and Open Berlin are no reference for one execution: their
+`output_experienced_plans` carry the same scores as `output_plans`, bit for
+bit (Berlin's run did not even write experienced plans), so averaged ones.
+
 **Caching.** MATSim outputs go to `output/<case>/` (git-ignored). A run is
 reused while its `manifest.json` key matches: MATSim version, the written
 config, overrides and the Java sources.

@@ -317,7 +317,7 @@ def tutorial_controller(iterations, runner=None, vehicles="schedule"):
 def test_pt_tutorial_learns(vehicles):
     result = tutorial_controller(8, vehicles=vehicles).run()
     m = result.metrics
-    assert all(row["stuck"] == 0 for row in m)
+    assert all(row["unfinished"] == 0 for row in m)
     assert all(row["pt_boardings"] > 0 for row in m)
     assert all(row["pt_max_load"] <= 80 for row in m)  # train capacity is never exceeded
     assert m[-1]["score_best"] > m[0]["score_executed"]

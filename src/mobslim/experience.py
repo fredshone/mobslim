@@ -72,6 +72,11 @@ class ExperiencedLeg:
     links: tuple[int, ...]
     # pt legs: the rides started (possibly none: walked); None for other legs
     rides: Optional[tuple[ExperiencedRide, ...]] = None
+    # walks to and from the network (MATSim's access and egress legs, see
+    # mobslim.mobsim._common.AccessEgress): (time [s], distance [m]) of the
+    # two together, within the leg's times; None: none. ``distance`` is the
+    # vehicle's alone
+    walk: Optional[tuple[float, float]] = None
 
     @property
     def travel_time(self) -> Optional[float]:
@@ -102,17 +107,46 @@ class ExperiencedPlan:
 
 
 class _Builder:
-    __slots__ = ("elements", "act", "leg", "stuck")
+    __slots__ = ("elements", "act", "parts", "leg", "stuck")
 
     def __init__(self, first_type: str, first_node: int):
         self.elements: list = []
         self.act = (first_type, first_node, None)  # open activity
+        self.parts: list = []  # the trip's closed legs: (mode, dep, arr, distance, links)
         self.leg = None  # open leg: [mode, dep, distance, links]
         self.stuck = False
 
 
+def is_stage_activity(act_type: str) -> bool:
+    """MATSim's stage activities (``"car interaction"``), between the legs of
+    one trip: not part of the plan."""
+    return act_type.endswith(" interaction")
+
+
+def _trip_leg(parts: list, stuck_mode: Optional[str] = None) -> "ExperiencedLeg":
+    """One leg from a trip's legs ``(mode, dep, arr, distance, links)``: the
+    vehicle's leg between its walks to and from the network, if it had
+    them (see :class:`ExperiencedLeg`). ``stuck_mode``: the trip's mode,
+    for a person stuck in it (perhaps still on the walk to the network)."""
+    if len(parts) == 1:
+        mode, dep, arr, dist, links = parts[0]
+        return ExperiencedLeg(stuck_mode or mode, dep, arr, dist, links)
+    main = parts[1]
+    if parts[-1][2] is None:  # stuck: no walk scored, as no time
+        return ExperiencedLeg(main[0], parts[0][1], None, main[3], main[4])
+    walks = [p for i, p in enumerate(parts) if i != 1]
+    walk_time = sum(p[2] - p[1] for p in walks if p[2] is not None)
+    walk_dist = sum(p[3] for p in walks)
+    return ExperiencedLeg(main[0], parts[0][1], parts[-1][2], main[3], main[4],
+                          walk=(walk_time, walk_dist))
+
+
 class ExperiencedPlanCollector(EventHandler):
-    """Builds one :class:`ExperiencedPlan` per person from events."""
+    """Builds one :class:`ExperiencedPlan` per person from events.
+
+    A trip MATSim splits into a walk, the vehicle's leg and a walk, between
+    stage activities (``"car interaction"``, see :class:`ExperiencedLeg`),
+    becomes one leg, as the mobsims' trajectories have it."""
 
     handles = (ActivityStart, ActivityEnd, PersonDeparture, PersonArrival,
                LinkEnter, Teleportation, PersonStuck)
@@ -136,6 +170,8 @@ class ExperiencedPlanCollector(EventHandler):
             b.leg[2] += self._length[e.link]
             b.leg[3].append(e.link)
         elif t is ActivityEnd:
+            if is_stage_activity(e.act_type):
+                return
             act_type, node, start = b.act
             b.elements.append(ExperiencedActivity(act_type, node, start, e.time))
             b.act = None
@@ -145,21 +181,31 @@ class ExperiencedPlanCollector(EventHandler):
             b.leg[2] = e.distance
         elif t is PersonArrival:
             mode, dep, dist, links = b.leg
-            b.elements.append(ExperiencedLeg(mode, dep, e.time, dist, tuple(links)))
+            b.parts.append((mode, dep, e.time, dist, tuple(links)))
             b.leg = None
         elif t is ActivityStart:
+            if is_stage_activity(e.act_type):
+                return
+            if b.parts:
+                b.elements.append(_trip_leg(b.parts))
+                b.parts = []
             b.act = (e.act_type, e.node, e.time)
         elif t is PersonStuck:
             b.stuck = True
             if b.leg is not None:
                 mode, dep, dist, links = b.leg
-                b.elements.append(ExperiencedLeg(mode, dep, None, dist, tuple(links)))
+                b.parts.append((mode, dep, None, dist, tuple(links)))
                 b.leg = None
+            if b.parts:
+                b.elements.append(_trip_leg(b.parts, e.mode))
+                b.parts = []
 
     def finish(self) -> None:
         plans = []
         for b in self._b:
             elements = list(b.elements)
+            if b.parts:  # arrived, its activity not started yet
+                elements.append(_trip_leg(b.parts))
             if b.act is not None:
                 act_type, node, start = b.act
                 elements.append(ExperiencedActivity(act_type, node, start, None))

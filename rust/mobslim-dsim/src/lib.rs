@@ -68,13 +68,46 @@
 //! storage until it crosses the node, as in mobslim's other mobsims
 //! (`buffer_in_storage`); matsim-rust frees it when the vehicle enters the
 //! buffer (`buffer_in_storage=false`).
+//!
+//! **Kinematic waves** (`kw`, MATSim's `kinematicWaves`): space freed on a
+//! link reaches its entry side as a hole, `max(hole time, 1)` ticks after it
+//! was freed (when the vehicle crosses the node, or with
+//! `buffer_in_storage=false` enters the buffer, where MATSim makes its
+//! hole); and a node moves a vehicle into a link only while the link's
+//! inflow capacity is positive (see `Inflow` in `_common.py`; departures
+//! face storage only). Nodes and departures poll every tick, so nothing
+//! else changes.
+//!
+//! **Compiled per dynamics.** The workers run a kernel compiled for the
+//! run's link dynamics (FIFO or passing) and traffic dynamics (queue or
+//! kinematic waves), the type parameters of `Worker<L, T>` (see `dynamics`).
+//! The traffic type is also each entry side's state for its dynamics, so
+//! that a queue run's entry sides carry no holes.
+//!
+//! **Two builds.** A binary holding several kernels runs each more slowly
+//! than one holding a single kernel (by 8-20% on an 80x80 grid: LLVM
+//! inlines and lays out the shared code differently), so the default, FIFO
+//! links with queue traffic, has a binary of its own: this crate built
+//! without features (`mobslim_dsim`). The cargo feature `variants` builds
+//! the other three kernels instead (passing links, kinematic waves, both:
+//! `mobslim_dsim_variants`, rust/mobslim-dsim-variants). Each build refuses
+//! the runs the other holds.
+
+#[path = "../../shared/dynamics.rs"]
+#[cfg_attr(not(feature = "variants"), allow(dead_code))] // passing links are in the variants build
+mod dynamics;
+#[cfg(feature = "variants")]
+use dynamics::PassingLinks;
+use dynamics::{FifoLinks, LinkDynamics, Links, TrafficDynamics};
 
 #[path = "../../shared/traversal_sums.rs"]
 mod traversal_sums;
 use traversal_sums::{SparseSums, TraversalSums};
 
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -106,7 +139,10 @@ const EV_ENTER_VEH: u32 = 12;
 const EV_LEAVE_VEH: u32 = 13;
 const EV_VEH_LINK_ENTER: u32 = 14;
 const EV_VEH_LINK_LEAVE: u32 = 15;
-const N_EVENT_KINDS: usize = 16;
+// walks to and from the network (ref: the leg)
+const EV_ACCESS: u32 = 16;
+const EV_EGRESS: u32 = 17;
+const N_EVENT_KINDS: usize = 18;
 const KIND_SHIFT: u32 = 58;
 const PERSON_SHIFT: u32 = 29;
 
@@ -126,7 +162,10 @@ const PAX_AT_STOP: u8 = 3; // x: ride
 const PAX_ARRIVE: u8 = 4; // x: leg
 const TRIP_START: u8 = 5; // x: trip (p: n_plans + trip)
 const TRIP_MOVE: u8 = 6; // a trip off the network reaching its next stop's link (x: trip)
-const ACT_KINDS: [u8; 6] = [START_ACT, END_ACT, PAX_AT_STOP, PAX_ARRIVE, TRIP_START, TRIP_MOVE];
+const ACCESS_DONE: u8 = 7; // x: leg
+const EGRESS_DONE: u8 = 8; // x: leg
+const ACT_KINDS: [u8; 8] =
+    [START_ACT, END_ACT, PAX_AT_STOP, PAX_ARRIVE, TRIP_START, TRIP_MOVE, ACCESS_DONE, EGRESS_DONE];
 
 // trip tasks, run by the link the trip (or its stop) is on
 const STOP_ARRIVE: u8 = 0;
@@ -157,7 +196,9 @@ fn splitmix(state: &mut u64) -> u64 {
 }
 
 struct Inputs {
-    queue_steps: Vec<i64>, // per link: ticks a vehicle stays in the queue (>= 1)
+    // per speed class and link: ticks a vehicle stays in the queue (>= 1;
+    // `n_links` per class, class 0 the links' free speeds)
+    queue_steps: Vec<i64>,
     cap: Vec<f64>,         // per link: flow capacity per tick [veh]
     storage: Vec<f64>,     // per link [veh]
     act_offsets: Vec<i64>,
@@ -222,7 +263,19 @@ struct Inputs {
     // derived
     n_plan_links: usize,
     trip_pce: Vec<f64>,
-    person_pce: Vec<f64>, // per plan: its vehicle's PCE (its mode's, default 1)
+    // per leg: its vehicle's PCE and speed class
+    leg_pce: Vec<f64>,
+    leg_class: Vec<u32>,
+    // per leg: the walks to and from the network in ticks (-1: none);
+    // empty without walks
+    leg_access: Vec<i64>,
+    leg_egress: Vec<i64>,
+    link_dynamics: LinkDynamics,       // FIFO or passing links (MATSim's PassingQ)
+    traffic_dynamics: TrafficDynamics, // queue or kinematic waves
+    // kinematic waves: per link, the hole time in ticks and the inflow
+    // headway (s/PCE); empty without
+    hole_steps: Vec<i64>,
+    inflow_headway: Vec<f64>,
     tr_rstart: Vec<usize>, // per trip: its first route position (network mode)
     ride_leg: Vec<u32>,    // per ride: its leg
 }
@@ -275,7 +328,7 @@ impl Inputs {
     }
     #[inline]
     fn pce(&self, v: Veh) -> f64 {
-        if self.is_trip(v) { self.trip_pce[v.p as usize - self.n_plans()] } else { self.person_pce[v.p as usize] }
+        if self.is_trip(v) { self.trip_pce[v.p as usize - self.n_plans()] } else { self.leg_pce[v.leg as usize] }
     }
     /// The link the trip `d` serves its stop `k` on (network mode), or where
     /// its stop is (schedule mode): the stop's link.
@@ -297,6 +350,89 @@ struct Veh {
 struct QEntry {
     v: Veh,
     earliest: i64,
+}
+
+/// A passing link's entry: least (earliest exit, entry order) first.
+struct PEntry {
+    key: (i64, u64),
+    e: QEntry,
+}
+
+impl PartialEq for PEntry {
+    fn eq(&self, o: &Self) -> bool {
+        self.key == o.key
+    }
+}
+impl Eq for PEntry {}
+impl PartialOrd for PEntry {
+    fn partial_cmp(&self, o: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for PEntry {
+    fn cmp(&self, o: &Self) -> CmpOrdering {
+        o.key.cmp(&self.key) // a max-heap of the reverse: least first
+    }
+}
+
+/// A link's queue: FIFO (`FifoLinks`), or by earliest exit, ties in order
+/// of entry, so a faster vehicle overtakes a slower one (`PassingLinks`).
+struct LinkQueue<L: Links> {
+    fifo: VecDeque<QEntry>,
+    heap: BinaryHeap<PEntry>,
+    seq: u64,
+    links: PhantomData<L>,
+}
+
+impl<L: Links> LinkQueue<L> {
+    fn new() -> Self {
+        LinkQueue { fifo: VecDeque::new(), heap: BinaryHeap::new(), seq: 0, links: PhantomData }
+    }
+    #[inline]
+    fn push_back(&mut self, e: QEntry) {
+        match L::DYNAMICS {
+            LinkDynamics::Fifo => self.fifo.push_back(e),
+            LinkDynamics::Passing => {
+                self.seq += 1;
+                self.heap.push(PEntry { key: (e.earliest, self.seq), e });
+            }
+        }
+    }
+    /// Puts `e` first, whatever its earliest exit (a trip back from a stop).
+    fn push_front(&mut self, e: QEntry) {
+        match L::DYNAMICS {
+            LinkDynamics::Fifo => self.fifo.push_front(e),
+            LinkDynamics::Passing => {
+                self.seq += 1;
+                self.heap.push(PEntry { key: (i64::MIN, u64::MAX - self.seq), e });
+            }
+        }
+    }
+    #[inline]
+    fn front(&self) -> Option<&QEntry> {
+        match L::DYNAMICS {
+            LinkDynamics::Fifo => self.fifo.front(),
+            LinkDynamics::Passing => self.heap.peek().map(|p| &p.e),
+        }
+    }
+    #[inline]
+    fn pop_front(&mut self) {
+        match L::DYNAMICS {
+            LinkDynamics::Fifo => {
+                self.fifo.pop_front();
+            }
+            LinkDynamics::Passing => {
+                self.heap.pop();
+            }
+        }
+    }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.fifo.is_empty() && self.heap.is_empty()
+    }
+    fn iter(&self) -> impl Iterator<Item = &QEntry> {
+        self.fifo.iter().chain(self.heap.iter().map(|p| &p.e))
+    }
 }
 
 /// A shared array whose elements are owned by one worker at a time: a
@@ -384,10 +520,10 @@ impl Shared {
 }
 
 /// The exit side of a link, owned by its to-node's worker.
-struct Link {
+struct Link<L: Links> {
     global: u32,
     to_node: u32, // local node index
-    q: VecDeque<QEntry>,
+    q: LinkQueue<L>,
     buf: VecDeque<Veh>,
     buf_pce: f64,
     acc: f64, // flow capacity for the next vehicle into the buffer
@@ -401,7 +537,7 @@ struct Link {
 }
 
 /// The entry side of a link, owned by its from-node's worker.
-struct Entry {
+struct Entry<T: Traffic> {
     global: u32,
     used: f64,
     max: f64,
@@ -410,6 +546,52 @@ struct Entry {
     departing: bool, // in the worker's list of entries with departures
     link: u32,       // local exit side, or NIL if split
     to_part: u32,
+    traffic: T, // the traffic dynamics' state (`Traffic`)
+}
+
+/// The kernel's traffic dynamics, as a type that is also each entry side's
+/// state for them: `QueueTraffic` (none) or `KinematicWaveTraffic`.
+trait Traffic: Send + 'static {
+    const DYNAMICS: TrafficDynamics;
+    fn new() -> Self;
+    /// The kinematic-wave state (called only with kinematic waves).
+    fn waves(&mut self) -> &mut KinematicWaveTraffic;
+}
+
+/// Queue dynamics: an entry side needs no state for them.
+struct QueueTraffic;
+
+impl Traffic for QueueTraffic {
+    const DYNAMICS: TrafficDynamics = TrafficDynamics::Queue;
+    #[inline]
+    fn new() -> Self {
+        QueueTraffic
+    }
+    #[inline]
+    fn waves(&mut self) -> &mut KinematicWaveTraffic {
+        unreachable!("queue links have no kinematic-wave state")
+    }
+}
+
+/// An entry side's kinematic-wave state: the holes on their way back
+/// (arrival tick, PCE), the PCE of those released (storage in use: `used -
+/// rel`), and the inflow zero time (see `Inflow` in `_common.py`).
+struct KinematicWaveTraffic {
+    holes: VecDeque<(i64, f64)>,
+    rel: f64,
+    next_rel: i64, // arrival of the oldest hole not released, or i64::MAX
+    izero: f64,
+}
+
+impl Traffic for KinematicWaveTraffic {
+    const DYNAMICS: TrafficDynamics = TrafficDynamics::KinematicWaves;
+    fn new() -> Self {
+        KinematicWaveTraffic { holes: VecDeque::new(), rel: 0.0, next_rel: i64::MAX, izero: f64::NEG_INFINITY }
+    }
+    #[inline]
+    fn waves(&mut self) -> &mut KinematicWaveTraffic {
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -452,11 +634,14 @@ struct Report {
     done: Vec<u32>,
     held: Vec<(u32, i64, i64)>, // persons still out there: (person, leg, link)
     on_link: Vec<(u32, u32)>,   // persons on a link at the end: (leg, route position)
+    egress: Vec<u32>,           // legs walking from the network at the end
     events: Vec<Event>,
     sums: SparseSums, // the persons' traversals of this worker's links
 }
 
-struct Worker<'a> {
+/// A worker thread, compiled for one combination of link dynamics (`L`)
+/// and traffic dynamics (`T`).
+struct Worker<'a, L: Links, T: Traffic> {
     me: usize,
     inp: &'a Inputs,
     ctx: &'a Ctx,
@@ -466,10 +651,14 @@ struct Worker<'a> {
     neighbours: Vec<u32>,
     alive: Vec<bool>,
     lloc: Vec<u32>, // global link -> local exit side
-    links: Vec<Link>,
+    links: Vec<Link<L>>,
+    // kinematic waves: per local exit side, the space taken this tick by a
+    // trip appearing on a split link (sent apart from the space freed, which
+    // travels as a hole); empty without
+    taken: Vec<f64>,
     sums: TraversalSums, // the persons' traversals, by local exit side
     eloc: Vec<u32>, // global link -> local entry side
-    entries: Vec<Entry>,
+    entries: Vec<Entry<T>>,
     nodes: Vec<u32>,
     node_rng: Vec<u64>,
     node_active: Vec<bool>,
@@ -502,7 +691,7 @@ struct Worker<'a> {
 
 const NO_ACTOR: u64 = u64::MAX;
 
-impl<'a> Worker<'a> {
+impl<'a, L: Links, T: Traffic> Worker<'a, L, T> {
     #[allow(clippy::too_many_arguments)]
     fn new(me: usize, inp: &'a Inputs, ctx: &'a Ctx, sh: &'a Shared, rx: Receiver<Msg>,
            tx: Vec<Sender<Msg>>, neighbours: Vec<u32>) -> Self {
@@ -525,7 +714,7 @@ impl<'a> Worker<'a> {
                 links.push(Link {
                     global: l as u32,
                     to_node: nloc[to as usize],
-                    q: VecDeque::new(),
+                    q: LinkQueue::new(),
                     buf: VecDeque::new(),
                     buf_pce: 0.0,
                     acc: inp.cap[l],
@@ -549,6 +738,7 @@ impl<'a> Worker<'a> {
                     departing: false,
                     link: lloc[l], // set above if the exit side is here too
                     to_part: pt as u32,
+                    traffic: T::new(),
                 });
             }
         }
@@ -560,7 +750,11 @@ impl<'a> Worker<'a> {
                 s
             })
             .collect();
-        let globals = links.iter().map(|l: &Link| l.global).collect();
+        let globals = links.iter().map(|l: &Link<L>| l.global).collect();
+        let n_taken = match T::DYNAMICS {
+            TrafficDynamics::Queue => 0,
+            TrafficDynamics::KinematicWaves => links.len(),
+        };
         let sums = TraversalSums::new(links.len(), inp.traversal_slot_bin.clone(), inp.traversal_slot,
                                       Some(globals));
         let k = inp.n_parts;
@@ -579,6 +773,7 @@ impl<'a> Worker<'a> {
             neighbours,
             lloc,
             links,
+            taken: vec![0.0; n_taken],
             sums,
             eloc,
             entries,
@@ -673,10 +868,34 @@ impl<'a> Worker<'a> {
         let leg = a - p as usize;
         self.out.dep.push((leg as u32, now));
         self.record(EV_DEPARTURE, p, leg);
+        if !inp.leg_access.is_empty() {
+            let w = inp.leg_access[leg];
+            if w > 0 {
+                // walks to the network first
+                self.schedule(Item { due: now + w, p, kind: ACCESS_DONE, x: leg as u32 }, self.me);
+                return;
+            }
+            if w == 0 {
+                self.record(EV_ACCESS, p, leg); // on the spot
+            }
+        }
+        self.start_leg(p, leg);
+    }
+
+    fn access_done(&mut self, p: u32, leg: usize) {
+        self.record(EV_ACCESS, p, leg);
+        self.progressed = true;
+        self.start_leg(p, leg);
+    }
+
+    /// The leg proper: drive, ride pt or teleport.
+    fn start_leg(&mut self, p: u32, leg: usize) {
+        let (inp, now) = (self.inp, self.now);
+        let a = leg + p as usize;
         if inp.leg_network[leg] != 0 {
             let (r0, r1) = (inp.route_offsets[leg] as usize, inp.route_offsets[leg + 1] as usize);
             if r0 == r1 {
-                self.arrive(p, leg, Some(inp.act_owner[a]));
+                self.leg_done(p, leg, Some(inp.act_owner[a]));
                 return;
             }
             let e = self.eloc[inp.route_links[r0] as usize];
@@ -703,6 +922,24 @@ impl<'a> Worker<'a> {
             let item = Item { due, p, kind: TELEPORT, x: leg as u32 };
             self.schedule(item, inp.act_part(a + 1));
         }
+    }
+
+    /// The vehicle's leg (or a teleport) ends at `node` (as `arrive`):
+    /// arrive, or walk from the network first (a walk of 0 s on the spot).
+    fn leg_done(&mut self, p: u32, leg: usize, node: Option<u32>) {
+        let inp = self.inp;
+        if !inp.leg_egress.is_empty() && inp.leg_egress[leg] >= 0 {
+            self.record(EV_EGRESS, p, leg);
+            let w = inp.leg_egress[leg];
+            if w > 0 {
+                self.progressed = true;
+                let a = leg + p as usize + 1;
+                let item = Item { due: self.now + w, p, kind: EGRESS_DONE, x: leg as u32 };
+                self.schedule(item, inp.act_part(a));
+                return;
+            }
+        }
+        self.arrive(p, leg, node);
     }
 
     /// Arrives at `node` (`None`: a teleport or walk, at the next activity's worker).
@@ -750,10 +987,11 @@ impl<'a> Worker<'a> {
                 END_ACT => self.end_act(it.p, it.x as usize),
                 TELEPORT => {
                     self.record(EV_TELEPORT, it.p, it.x as usize);
-                    self.arrive(it.p, it.x as usize, None);
+                    self.leg_done(it.p, it.x as usize, None);
                 }
                 PAX_AT_STOP => unsafe { self.pax_at_stop(it.p, it.x) },
-                PAX_ARRIVE => self.arrive(it.p, it.x as usize, None),
+                PAX_ARRIVE | EGRESS_DONE => self.arrive(it.p, it.x as usize, None),
+                ACCESS_DONE => self.access_done(it.p, it.x as usize),
                 TRIP_START => unsafe { self.trip_start(it.x as usize) },
                 _ => {
                     // a trip off the network reaches the link of its next stop
@@ -905,10 +1143,21 @@ impl<'a> Worker<'a> {
         if lk.from_part == NIL {
             self.deferred.push((self.eloc[link as usize], -pce));
         } else {
-            if lk.released == 0.0 {
-                self.freed_links.push(ll);
+            match T::DYNAMICS {
+                TrafficDynamics::Queue => {
+                    if lk.released == 0.0 {
+                        self.freed_links.push(ll);
+                    }
+                    lk.released -= pce;
+                }
+                TrafficDynamics::KinematicWaves => {
+                    let taken = &mut self.taken[ll as usize];
+                    if lk.released == 0.0 && *taken == 0.0 {
+                        self.freed_links.push(ll);
+                    }
+                    *taken += pce;
+                }
             }
-            lk.released -= pce;
         }
         let _ = sh;
         self.push_queue_at(ll, v, now);
@@ -1194,7 +1443,8 @@ impl<'a> Worker<'a> {
         let steps = if inp.is_trip(v) {
             inp.trip_link_steps[v.rpos as usize - inp.n_plan_links].max(1)
         } else {
-            inp.queue_steps[global]
+            let c = inp.leg_class[v.leg as usize] as usize;
+            inp.queue_steps[c * inp.n_links() + global]
         };
         self.push_queue_at(l, v, self.now + steps);
     }
@@ -1205,8 +1455,13 @@ impl<'a> Worker<'a> {
         let lk = &mut self.links[l as usize];
         lk.q.push_back(QEntry { v, earliest });
         let global = lk.global as usize;
-        // a sleeping link wakes for its first vehicle anyway
-        if !lk.active && lk.sleeping_until == NONE {
+        // a sleeping link wakes for its first vehicle anyway, and a passing
+        // link for a new head that may leave before the one it slept for
+        if !lk.active
+            && (lk.sleeping_until == NONE
+                || L::DYNAMICS == LinkDynamics::Passing && earliest < lk.sleeping_until)
+        {
+            lk.sleeping_until = NONE; // its entry in `sleeping` is then stale
             lk.active = true;
             self.active_links.push(l);
         }
@@ -1278,8 +1533,17 @@ impl<'a> Worker<'a> {
             let stuck = inp.stuck_ticks >= 0
                 && lk.stuck_start != NONE
                 && now - lk.stuck_start > inp.stuck_ticks;
-            let entry = &self.entries[self.eloc[next as usize] as usize];
-            if !(entry.max - entry.used > 0.0 || stuck) {
+            let e = self.eloc[next as usize] as usize;
+            let ok = match T::DYNAMICS {
+                TrafficDynamics::Queue => {
+                    let entry = &self.entries[e];
+                    entry.max - entry.used > 0.0
+                }
+                TrafficDynamics::KinematicWaves => {
+                    self.has_space(e) && now as f64 > self.entries[e].traffic.waves().izero + EPS
+                }
+            };
+            if !(ok || stuck) {
                 break;
             }
             let pce = inp.pce(v);
@@ -1298,7 +1562,70 @@ impl<'a> Worker<'a> {
                 self.sums.add(ll as usize, v.entered as f64, now as f64);
             }
             self.enter(Veh { rpos: v.rpos + 1, ..v }, next);
+            if T::DYNAMICS == TrafficDynamics::KinematicWaves {
+                // from upstream: takes inflow capacity
+                let k = self.entries[e].traffic.waves();
+                let base = (now - 1) as f64;
+                k.izero = (if k.izero > base { k.izero } else { base }) + pce * inp.inflow_headway[next as usize];
+            }
         }
+    }
+
+    /// Kinematic waves: whether entry side `e` has storage left, counting
+    /// the holes back. Storage in use is `used - rel`, both only growing
+    /// with holes, so arrived holes are released only when the link looks
+    /// full: the comparisons are the same.
+    fn has_space(&mut self, e: usize) -> bool {
+        let now = self.now;
+        let entry = &mut self.entries[e];
+        let (max, used) = (entry.max, entry.used);
+        let k = entry.traffic.waves();
+        if max - (used - k.rel) > 0.0 {
+            return true;
+        }
+        if now < k.next_rel {
+            return false; // no hole back yet
+        }
+        k.next_rel = i64::MAX;
+        while let Some(&(t, pce)) = k.holes.front() {
+            if t > now {
+                k.next_rel = t;
+                break;
+            }
+            k.holes.pop_front();
+            k.rel += pce;
+        }
+        max - (used - k.rel) > 0.0
+    }
+
+    /// Space freed (`r > 0`) or taken (`r < 0`) on entry side `e` this tick,
+    /// at its end: at once, or with kinematic waves freed space as a hole.
+    fn free_entry(&mut self, e: usize, r: f64) {
+        let inp = self.inp;
+        let entry = &mut self.entries[e];
+        if T::DYNAMICS == TrafficDynamics::Queue || r <= 0.0 {
+            entry.used -= r;
+            return;
+        }
+        let now = self.now;
+        let t = now + inp.hole_steps[entry.global as usize].max(1);
+        let k = entry.traffic.waves();
+        if now >= k.next_rel {
+            // release the arrived holes, so the queue stays short
+            k.next_rel = i64::MAX;
+            while let Some(&(a, p)) = k.holes.front() {
+                if a > now {
+                    k.next_rel = a;
+                    break;
+                }
+                k.holes.pop_front();
+                k.rel += p;
+            }
+        }
+        if k.holes.is_empty() {
+            k.next_rel = t;
+        }
+        k.holes.push_back((t, r));
     }
 
     fn departures(&mut self) {
@@ -1310,7 +1637,11 @@ impl<'a> Worker<'a> {
                 let entry = &self.entries[e as usize];
                 let Some(&v) = entry.waiting.front() else { break };
                 let stuck = inp.stuck_ticks >= 0 && now - entry.wait_since > inp.stuck_ticks;
-                if !(entry.max - entry.used > 0.0 || stuck) {
+                let ok = match T::DYNAMICS {
+                    TrafficDynamics::Queue => entry.max - entry.used > 0.0,
+                    TrafficDynamics::KinematicWaves => self.has_space(e as usize),
+                };
+                if !(ok || stuck) {
                     break;
                 }
                 let entry = &mut self.entries[e as usize];
@@ -1484,7 +1815,7 @@ impl<'a> Worker<'a> {
                     } else {
                         self.record(EV_LINK_LEAVE, v.p, global);
                         self.sums.add(ll, v.entered as f64, self.now as f64);
-                        self.arrive(v.p, v.leg as usize, Some(inp.link_to[global]));
+                        self.leg_done(v.p, v.leg as usize, Some(inp.link_to[global]));
                     }
                 }
                 Some(_) if lk.acc > MARGIN => {
@@ -1550,7 +1881,21 @@ impl<'a> Worker<'a> {
         }
         for l in std::mem::take(&mut self.freed_links) {
             let lk = &mut self.links[l as usize];
-            self.out_freed[lk.from_part as usize].push((lk.global, lk.released));
+            let out = &mut self.out_freed[lk.from_part as usize];
+            match T::DYNAMICS {
+                TrafficDynamics::Queue => out.push((lk.global, lk.released)),
+                TrafficDynamics::KinematicWaves => {
+                    // freed (holes) and taken apart
+                    if lk.released != 0.0 {
+                        out.push((lk.global, lk.released));
+                    }
+                    let taken = &mut self.taken[l as usize];
+                    if *taken != 0.0 {
+                        out.push((lk.global, -*taken));
+                    }
+                    *taken = 0.0;
+                }
+            }
             lk.released = 0.0;
         }
         for i in 0..self.neighbours.len() {
@@ -1568,7 +1913,7 @@ impl<'a> Worker<'a> {
     fn apply(&mut self, vehs: Vec<(u32, Veh)>, freed: Vec<(u32, f64)>) {
         for (link, r) in freed {
             let e = self.eloc[link as usize] as usize;
-            self.entries[e].used -= r;
+            self.free_entry(e, r);
         }
         for (link, v) in vehs {
             let l = self.lloc[link as usize];
@@ -1671,7 +2016,7 @@ impl<'a> Worker<'a> {
                 self.departures();
             }
             for (e, r) in std::mem::take(&mut self.deferred) {
-                self.entries[e as usize].used -= r;
+                self.free_entry(e as usize, r);
             }
             self.send();
             self.receive();
@@ -1714,6 +2059,7 @@ impl<'a> Worker<'a> {
         }
         for items in self.agenda.values() {
             held.extend(items.iter().filter_map(|it| held_item(inp, it)));
+            self.out.egress.extend(items.iter().filter(|it| it.kind == EGRESS_DONE).map(|it| it.x));
         }
         self.out.held = held;
         self.out.sums = std::mem::replace(&mut self.sums, TraversalSums::off()).into_sparse();
@@ -1735,7 +2081,7 @@ fn trip_part(inp: &Inputs, d: usize) -> usize {
 /// A person's (leg, link) from an agenda item it is in, if it is a person's.
 fn held_item(inp: &Inputs, it: &Item) -> Option<(u32, i64, i64)> {
     match it.kind {
-        TELEPORT | PAX_ARRIVE => Some((it.p, it.x as i64, -1)),
+        TELEPORT | PAX_ARRIVE | ACCESS_DONE | EGRESS_DONE => Some((it.p, it.x as i64, -1)),
         PAX_AT_STOP => Some((it.p, inp.ride_leg[it.x as usize] as i64, -1)),
         TRIP_START | TRIP_MOVE => None,
         _ => Some((it.p, -1, -1)),
@@ -1812,6 +2158,38 @@ fn gate(inp: &Inputs, adj: &[Vec<u32>]) -> i64 {
     gate
 }
 
+/// Run worker `me`, compiled for the run's choices: one choice per function,
+/// each turning its enum into its type parameter.
+fn run_worker(me: usize, inp: &Inputs, ctx: &Ctx, sh: &Shared, rx: Receiver<Msg>, tx: Vec<Sender<Msg>>,
+              neighbours: Vec<u32>) -> (Report, Receiver<Msg>) {
+    match (inp.link_dynamics, inp.traffic_dynamics) {
+        #[cfg(not(feature = "variants"))]
+        (LinkDynamics::Fifo, TrafficDynamics::Queue) => {
+            Worker::<FifoLinks, QueueTraffic>::new(me, inp, ctx, sh, rx, tx, neighbours).run()
+        }
+        #[cfg(feature = "variants")]
+        (LinkDynamics::Passing, TrafficDynamics::Queue) => {
+            Worker::<PassingLinks, QueueTraffic>::new(me, inp, ctx, sh, rx, tx, neighbours).run()
+        }
+        #[cfg(feature = "variants")]
+        (LinkDynamics::Fifo, TrafficDynamics::KinematicWaves) => {
+            Worker::<FifoLinks, KinematicWaveTraffic>::new(me, inp, ctx, sh, rx, tx, neighbours).run()
+        }
+        #[cfg(feature = "variants")]
+        (LinkDynamics::Passing, TrafficDynamics::KinematicWaves) => {
+            Worker::<PassingLinks, KinematicWaveTraffic>::new(me, inp, ctx, sh, rx, tx, neighbours).run()
+        }
+        _ => unreachable!("`run` refuses the dynamics this build does not hold"),
+    }
+}
+
+/// Whether this build holds the kernel for the given dynamics (see "Two
+/// builds" at the top).
+fn holds(link: LinkDynamics, traffic: TrafficDynamics) -> bool {
+    let default = link == LinkDynamics::Fifo && traffic == TrafficDynamics::Queue;
+    default != cfg!(feature = "variants")
+}
+
 fn simulate(inp: &Inputs) -> Outputs {
     let k = inp.n_parts;
     let n_plans = inp.n_plans();
@@ -1862,7 +2240,7 @@ fn simulate(inp: &Inputs) -> Outputs {
             .enumerate()
             .map(|(me, (rx, nb))| {
                 let (ctx, sh, tx) = (&ctx, &sh, txs.clone());
-                scope.spawn(move || Worker::new(me, inp, ctx, sh, rx, tx, nb).run())
+                scope.spawn(move || run_worker(me, inp, ctx, sh, rx, tx, nb))
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("worker thread panicked")).collect()
@@ -1878,6 +2256,7 @@ fn simulate(inp: &Inputs) -> Outputs {
     let base = if inp.link_times { 0 } else { inp.n_plan_links };
     let mut enter = vec![f32::NAN; inp.route_links.len() - base];
     let mut on_link = Vec::new();
+    let mut egress = Vec::new();
     // a plan of one activity is done from the start
     let mut done: Vec<bool> =
         (0..n_plans).map(|p| inp.act_offsets[p] as usize == inp.last_act(p)).collect();
@@ -1892,6 +2271,7 @@ fn simulate(inp: &Inputs) -> Outputs {
             }
         }
         on_link.extend(rep.on_link);
+        egress.extend(rep.egress);
         for &(i, t) in &rep.enter {
             enter[i as usize - base] = t as f32;
         }
@@ -1947,6 +2327,10 @@ fn simulate(inp: &Inputs) -> Outputs {
         .collect();
     for (leg, rpos) in on_link {
         leg_entered[leg as usize] = (rpos as i64 - off[leg as usize] + 1) as i32;
+    }
+    for leg in egress {
+        let l = leg as usize;
+        leg_entered[l] = (off[l + 1] - off[l]) as i32; // walking from the network
     }
     let stuck_leg = (0..n_plans).filter(|&p| stuck[p]).map(|p| where_[p].0).collect();
     let stuck_link = (0..n_plans).filter(|&p| stuck[p]).map(|p| where_[p].1).collect();
@@ -2017,7 +2401,8 @@ fn csr(n: usize, key: &[u32]) -> (Vec<usize>, Vec<u32>) {
                     trip_access_steps, trip_egress_steps, trip_parallel, door_open_steps,
                     door_close_steps, trip_network, rs_network, rs_link, buffer_in_storage=true, junction_delay=1,
                     traversal_slot=0.0, traversal_slot_bin=None, link_times=true,
-                    person_pce=None))]
+                    leg_pce=None, leg_class=None, leg_access_steps=None, leg_egress_steps=None,
+                    passing=0, kw=0, hole_steps=None, inflow_headway=None))]
 #[allow(clippy::too_many_arguments)]
 fn run<'py>(
     py: Python<'py>,
@@ -2076,7 +2461,14 @@ fn run<'py>(
     traversal_slot: f64,
     traversal_slot_bin: Option<PyReadonlyArray1<'py, i64>>,
     link_times: bool,
-    person_pce: Option<PyReadonlyArray1<'py, f64>>,
+    leg_pce: Option<PyReadonlyArray1<'py, f64>>,
+    leg_class: Option<PyReadonlyArray1<'py, i64>>,
+    leg_access_steps: Option<PyReadonlyArray1<'py, i64>>,
+    leg_egress_steps: Option<PyReadonlyArray1<'py, i64>>,
+    passing: i64,
+    kw: i64,
+    hole_steps: Option<PyReadonlyArray1<'py, i64>>,
+    inflow_headway: Option<PyReadonlyArray1<'py, f64>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let n_links = cap.as_array().len();
     let act_offsets = act_offsets.as_array().to_vec();
@@ -2117,7 +2509,9 @@ fn run<'py>(
     let act_owner = idx(&act_owner, n_nodes, "activity owner node")?;
     let node_part = idx(&node_part, n_parts, "partition")?;
     if link_from.len() != n_links || link_to.len() != n_links || node_part.len() != n_nodes
-        || queue_steps.as_array().len() != n_links || storage.as_array().len() != n_links
+        || queue_steps.as_array().is_empty() != (n_links == 0)
+        || queue_steps.as_array().len() % n_links.max(1) != 0
+        || storage.as_array().len() != n_links
     {
         return Err(err("link and node arrays must match the network"));
     }
@@ -2167,6 +2561,32 @@ fn run<'py>(
         }
     }
     let queue_steps: Vec<i64> = queue_steps.as_array().iter().map(|&s| s.max(1)).collect();
+    let n_classes = if n_links == 0 { 1 } else { queue_steps.len() / n_links };
+    let n_legs = leg_network.as_array().len();
+    let leg_pce = match leg_pce {
+        Some(a) if a.as_array().len() == n_legs => a.as_array().to_vec(),
+        Some(_) => return Err(err("leg_pce must have one entry per leg")),
+        None => vec![1.0; n_legs],
+    };
+    if leg_pce.iter().any(|&x| !(x.is_finite() && x >= 0.0)) {
+        return Err(err("leg_pce must be finite and non-negative"));
+    }
+    let leg_class: Vec<u32> = match leg_class {
+        Some(a) if a.as_array().len() == n_legs => {
+            let a = a.as_array();
+            if a.iter().any(|&c| c < 0 || c as usize >= n_classes) {
+                return Err(err("leg_class out of range"));
+            }
+            a.iter().map(|&c| c as u32).collect()
+        }
+        Some(_) => return Err(err("leg_class must have one entry per leg")),
+        None => vec![0; n_legs],
+    };
+    let leg_access: Vec<i64> = leg_access_steps.map_or_else(Vec::new, |a| a.as_array().to_vec());
+    let leg_egress: Vec<i64> = leg_egress_steps.map_or_else(Vec::new, |a| a.as_array().to_vec());
+    if leg_access.len() != leg_egress.len() || !(leg_access.is_empty() || leg_access.len() == n_legs) {
+        return Err(err("leg_access_steps and leg_egress_steps must have one entry per leg, or none"));
+    }
     let (in_off, in_links) = csr(n_nodes, &link_to);
     let inp = Inputs {
         queue_steps,
@@ -2233,14 +2653,29 @@ fn run<'py>(
         door_close: door_close_steps,
         n_plan_links,
         trip_pce: trip_pce.as_array().to_vec(),
-        person_pce: match &person_pce {
-            Some(a) if a.as_array().len() == n_plans => a.as_array().to_vec(),
-            Some(_) => return Err(err("person_pce must have one entry per plan")),
-            None => vec![1.0; n_plans],
-        },
+        leg_pce,
+        leg_class,
+        leg_access,
+        leg_egress,
+        link_dynamics: LinkDynamics::from_passing(passing),
+        traffic_dynamics: TrafficDynamics::from_kw(kw),
+        hole_steps: hole_steps.map_or_else(Vec::new, |a| a.as_array().to_vec()),
+        inflow_headway: inflow_headway.map_or_else(Vec::new, |a| a.as_array().to_vec()),
         tr_rstart,
         ride_leg,
     };
+    if !holds(inp.link_dynamics, inp.traffic_dynamics) {
+        return Err(err(if cfg!(feature = "variants") {
+            "this build (mobslim_dsim_variants) runs passing links or kinematic waves; \
+             FIFO links with queue traffic run in mobslim_dsim"
+        } else {
+            "this build (mobslim_dsim) runs FIFO links with queue traffic only; passing links \
+             and kinematic waves run in mobslim_dsim_variants"
+        }));
+    }
+    if inp.traffic_dynamics == TrafficDynamics::KinematicWaves && (inp.hole_steps.len() != n_links || inp.inflow_headway.len() != n_links) {
+        return Err(err("kinematic waves need hole_steps and inflow_headway per link"));
+    }
     let mut o = py.allow_threads(|| simulate(&inp));
     let sums = match o.sums.take() {
         Some(s) => s.into_py(py)?,

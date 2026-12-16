@@ -359,10 +359,7 @@ def assign_activity_links(scenario: "Scenario",
 
 
 def _network_modes(scenario: "Scenario") -> frozenset:
-    modes = scenario.network.modes
-    if scenario.transit is not None:
-        modes = modes - set(scenario.transit.params.passenger_modes)
-    return modes
+    return scenario.modes.routed_network_modes
 
 
 def _unroute(batch, changed: np.ndarray, network_modes):

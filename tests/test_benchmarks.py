@@ -38,7 +38,7 @@ def test_run_matches_controller_results(workload):
     run = BENCHMARKS["run.controller"]
     info = run.info(run.setup(workload)())
     assert info["iterations"] == SCENARIOS["equil"].iterations
-    assert info["stuck"] == 0
+    assert info["unfinished"] == 0
 
 
 def test_stage_breakdown_covers_the_run(workload):

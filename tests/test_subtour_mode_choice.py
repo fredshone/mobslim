@@ -1,5 +1,6 @@
-"""SubtourModeChoice: MATSim's ChooseRandomLegModeForSubtour
-(``fromSpecifiedModesToSpecifiedModes``).
+"""SubtourModeChoice: MATSim's ChooseRandomLegModeForSubtour, with
+``betweenAllAndFewerConstraints`` (the default) and
+``fromSpecifiedModesToSpecifiedModes``.
 
 The activity chains and the "car never teleports" check are those of MATSim's
 ``ChooseRandomLegModeForSubtourTest``; the choice sets are worked by hand from
@@ -21,7 +22,13 @@ from mobslim.replanning import (
     Reroute,
     SubtourModeChoice,
 )
-from mobslim.replanning.modules import subtour_choice_set, subtours
+from mobslim.replanning.modules import (
+    BETWEEN_ALL,
+    FROM_SPECIFIED,
+    subtour_choice_set,
+    subtour_tree,
+    subtours,
+)
 from mobslim.routing import TravelTimeTable
 from tests.test_vectorised_replanning import ScalarDraws
 
@@ -55,8 +62,16 @@ def test_subtours(chain, expected):
 
 # --------------------------------------------------------------- choice sets
 
-def choices(chain, modes, permissible=MODES):
-    return sorted(subtour_choice_set(locs(chain), modes.split(), MODES, ["car"], permissible))
+def choices(chain, modes, permissible=MODES, behavior=FROM_SPECIFIED):
+    return sorted(subtour_choice_set(locs(chain), modes.split(), MODES, ["car"], permissible,
+                                     behavior=behavior))
+
+
+def between(chain, modes, permissible=MODES):
+    return choices(chain, modes, permissible, BETWEEN_ALL)
+
+
+# fromSpecifiedModesToSpecifiedModes (MATSim's default)
 
 
 def test_choice_set_simple():
@@ -84,7 +99,7 @@ def test_choice_set_vehicle_moved_inside():
 
 def test_choice_set_unknown_mode_is_skipped():
     assert subtour_choice_set(locs("1 2 1"), ["bike", "bike"], MODES, ["car"], MODES) == []
-    # only the subtours using unknown modes
+    # only the subtours using unknown modes (the whole day uses one too)
     assert sorted(subtour_choice_set(locs("1 2 1 3 1"), ["bike", "bike", "pt", "pt"], MODES,
                                      ["car"], MODES)) == [(2, 4, "car"), (2, 4, "walk")]
 
@@ -97,6 +112,82 @@ def test_choice_set_single_trip_subtour():
     # with single-trip subtour modes without car
     assert sorted(subtour_choice_set(locs("1 1"), ["pt"], MODES, ["car"], MODES,
                                      single_trip_modes=["pt", "walk"])) == [(0, 1, "walk")]
+
+
+# betweenAllAndFewerConstraints (the default), worked from MATSim's code
+
+def test_subtour_tree_parents_and_open_root():
+    tree = subtour_tree(locs("1 2 3 2 1"))
+    inner, outer = tree
+    assert (inner.first, inner.end, outer.first, outer.end) == (1, 3, 0, 4)
+    assert inner.parent is outer and outer.parent is None and outer.closed
+    # two tours at home: both top-level, no subtour covers the day
+    assert [s.parent for s in subtour_tree(locs("1 2 1 3 1"))] == [None, None]
+    # an open plan: the open root (all trips) last, parent of the closed ones
+    tree = subtour_tree(locs("1 2 1 3"))
+    assert [(s.first, s.end, s.closed) for s in tree] == [(0, 2, True), (0, 3, False)]
+    assert tree[0].parent is tree[1]
+
+
+def test_between_nested():
+    # the outer tour may take any mode none of its trips all use (car too)
+    assert between("1 2 3 2 1", "car pt pt car") == [
+        (0, 4, "car"), (0, 4, "pt"), (0, 4, "walk"), (1, 3, "car"), (1, 3, "walk")]
+    assert between("1 2 3 2 1", "pt walk walk pt") == [
+        (0, 4, "car"), (0, 4, "pt"), (0, 4, "walk"), (1, 3, "pt")]
+
+
+def test_between_top_level_may_move_a_vehicle():
+    # the inner loop moves the car (2 -> 3, walks back): it can't switch, but
+    # the top-level tour can
+    assert between("1 2 3 2 1", "pt car walk pt") == [
+        (0, 4, "car"), (0, 4, "pt"), (0, 4, "walk")]
+
+
+def test_between_whole_day():
+    # two tours at home: each, and the whole day at once
+    assert between("1 2 1 3 1", "car car car car") == [
+        (0, 2, "pt"), (0, 2, "walk"), (0, 4, "pt"), (0, 4, "walk"), (2, 4, "pt"), (2, 4, "walk")]
+    # a day that is one tour gets no extra candidate
+    assert between("1 2 1", "car car") == [(0, 2, "pt"), (0, 2, "walk")]
+
+
+def test_between_open_plans():
+    # MATSim's default skips open plans; this switches them (and their car)
+    assert choices("1 2 3", "pt pt") == []
+    assert between("1 2 3", "pt pt") == [(0, 2, "car"), (0, 2, "walk")]
+    assert between("1 2 3", "car car") == [(0, 2, "pt"), (0, 2, "walk")]
+    assert between("1 2 1 3", "car car car") == [
+        (0, 2, "pt"), (0, 2, "walk"), (0, 3, "pt"), (0, 3, "walk")]
+    # the closed tour inside an open plan has a parent (the open root): it
+    # may not move the car; the open root may
+    assert between("1 2 1 3", "car walk car") == [(0, 3, "car"), (0, 3, "pt"), (0, 3, "walk")]
+
+
+def test_between_raises_on_a_mixed_subtour():
+    smc = SubtourModeChoice(MODES, ["car"])
+    loc = locs("1 2 1 3 1")
+    modes = ["car", "pt", "pt", "pt"]  # the first tour mixes car and pt
+    raised = whole = 0
+    for k in range(40):
+        u_pick = (k + 0.5) / 40
+        try:
+            new = smc.new_modes(loc, modes, False, 1.0, u_pick, 0.0)
+        except ValueError as e:
+            assert "mixes chain-based and other modes" in str(e)
+            raised += 1
+            continue
+        whole += new is not None
+    assert raised and whole
+    # the other behaviour never raises
+    old = SubtourModeChoice(MODES, ["car"], behavior=FROM_SPECIFIED)
+    for k in range(40):
+        old.new_modes(loc, modes, False, 1.0, (k + 0.5) / 40, 0.0)
+
+
+def test_behavior_is_checked():
+    with pytest.raises(ValueError, match="behavior"):
+        SubtourModeChoice(MODES, ["car"], behavior="fromAllModesToSpecifiedModes")
 
 
 # ------------------------------------------------------ car never teleports
@@ -147,7 +238,7 @@ def test_never_car_without_availability(chain):
 def test_changes_one_subtour_from_car():
     # MATSim's testSubTourMutationToPt: car everywhere -> exactly one root
     # subtour (with whatever is nested in it) switched to pt
-    smc = SubtourModeChoice(["car", "pt"], ["car"])
+    smc = SubtourModeChoice(["car", "pt"], ["car"], behavior=FROM_SPECIFIED)
     loc = locs("1 2 1 3 1")
     seen = set()
     for s in range(50):
@@ -155,6 +246,13 @@ def test_changes_one_subtour_from_car():
         new = smc.new_modes(loc, ["car"] * 4, False, r.random(), r.random(), r.random())
         seen.add(tuple(new))
     assert seen == {("pt", "pt", "car", "car"), ("car", "car", "pt", "pt")}
+    # betweenAllAndFewerConstraints: or the whole day
+    smc = SubtourModeChoice(["car", "pt"], ["car"])
+    seen = set()
+    for s in range(60):
+        r = Random(s)
+        seen.add(tuple(smc.new_modes(loc, ["car"] * 4, False, r.random(), r.random(), r.random())))
+    assert seen == {("pt", "pt", "car", "car"), ("car", "car", "pt", "pt"), ("pt",) * 4}
 
 
 # ------------------------------------------------------- plans and batches
@@ -172,14 +270,14 @@ def grid():
     return grid_network(5, spacing=500.0)
 
 
-def plans_and_ctx(grid, attributes=None):
+def plans_and_ctx(grid, attributes=None, one_mode=False):
     names = sorted({x for c in CHAINS for x in locs(c)}, key=int)
     nodes = {name: i for i, name in enumerate(names)}
     plans = {}
     for k, chain in enumerate(CHAINS * 3):
         n = len(locs(chain)) - 1
-        modes = [["car", "pt", "walk"][(k + t) % 3] if k >= len(CHAINS) else "car"
-                 for t in range(n)]
+        modes = [["car", "pt", "walk"][(k + (0 if one_mode else t)) % 3] if k >= len(CHAINS)
+                 else "car" for t in range(n)]
         plans[k] = plan_of(chain, modes, nodes)
     pop = Population.from_plans(plans)
     if attributes:
@@ -188,12 +286,15 @@ def plans_and_ctx(grid, attributes=None):
     return pop, ctx
 
 
-def test_batch_matches_per_plan(grid):
-    pop, ctx = plans_and_ctx(grid, lambda i: {"carAvail": "never" if i % 4 == 0 else "always"})
+@pytest.mark.parametrize("behavior", [BETWEEN_ALL, FROM_SPECIFIED])
+def test_batch_matches_per_plan(grid, behavior):
+    # mixed subtours only for fromSpecified (betweenAll raises on them, as MATSim)
+    pop, ctx = plans_and_ctx(grid, lambda i: {"carAvail": "never" if i % 4 == 0 else "always"},
+                             one_mode=behavior == BETWEEN_ALL)
     plans = pop.selected_plans()
-    for smc in (SubtourModeChoice(MODES, ["car"]),
+    for smc in (SubtourModeChoice(MODES, ["car"], behavior=behavior),
                 SubtourModeChoice(MODES, ["car"], consider_car_availability=True,
-                                  proba_single_trip=0.3)):
+                                  proba_single_trip=0.3, behavior=behavior)):
         u = np.random.default_rng(5).random((len(plans), 3))
 
         class Draws:
@@ -248,6 +349,8 @@ def test_matsim_config_builds_subtour_mode_choice(tmp_path):
     <param name="chainBasedModes" value="car"/>
     <param name="considerCarAvailability" value="true"/>
     <param name="modes" value="car,pt,walk"/>
+    <param name="behavior" value="betweenAllAndFewerConstraints"/>
+    <param name="coordDistance" value="100"/>
   </module>
 </config>"""
     path = tmp_path / "config.xml"
@@ -263,6 +366,12 @@ def test_matsim_config_builds_subtour_mode_choice(tmp_path):
     assert module.modes == ("car", "pt", "walk")
     assert module.chain_based_modes == ("car",)
     assert module.consider_car_availability
+    assert module.behavior == BETWEEN_ALL
+    # silent: MATSim's default
+    path.write_text(xml.replace('<param name="behavior" value="betweenAllAndFewerConstraints"/>',
+                                ""))
+    manager, _ = strategy_manager(MatsimConfig.load(path))
+    assert manager.strategies[1][1].modules[0].behavior == FROM_SPECIFIED
 
 
 def test_mobslim_config_strategy():
@@ -270,5 +379,21 @@ def test_mobslim_config_strategy():
 
     s = _strategy({"name": "subtour_mode_choice", "weight": 0.1, "modes": ["car", "pt"],
                    "chain_based_modes": ["car"], "consider_car_availability": True,
-                   "proba_single_trip": 0.0})
+                   "proba_single_trip": 0.0, "behavior": FROM_SPECIFIED, "on_mixed": "skip"})
     assert isinstance(s.modules[0], SubtourModeChoice)
+    assert (s.modules[0].behavior, s.modules[0].on_mixed) == (FROM_SPECIFIED, "skip")
+
+
+def test_mobslim_config_defaults(tmp_path):
+    from mobslim.config.mobslim import MobslimConfig
+    from tests.test_mobslim_config import _config
+
+    cfg = MobslimConfig.load(_config(tmp_path, """
+replanning:
+  strategy_sets:
+    default:
+      - {name: change_exp_beta, weight: 0.8}
+      - {name: subtour_mode_choice, weight: 0.2, modes: [car, pt]}
+"""))
+    smc = cfg.strategies().strategies[1][1].modules[0]
+    assert (smc.behavior, smc.on_mixed) == (BETWEEN_ALL, "raise")

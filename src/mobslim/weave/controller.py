@@ -147,6 +147,11 @@ class Weave(Controller):
         if runner is not None and not isinstance(runner, VectorRunner):
             raise TypeError("Weave innovates with a VectorRunner.")
         super().__init__(scenario, runner=runner, **kwargs)
+        if self.params.score_msa_start is not None:
+            raise ValueError("Weave does not average scores: score_msa_start needs Controller.")
+        if self.scenario.travel_time_sources is not None:
+            raise ValueError("Weave learns one travel time table from all vehicles: "
+                             "travel_time_sources (per mode) needs Controller.")
         if strands < 1:
             raise ValueError("strands must be >= 1.")
         if manager_split(self.strategies, len(scenario.population)) is None:
@@ -278,7 +283,7 @@ class Weave(Controller):
                     coverage=n_innovations / n if n else 0.0,
                     new_plans=merged.new_plans, pruned_plans=merged.pruned,
                     best_plan_changed=merged.best_changed,
-                    stuck_all_strands=int(sum(r.metrics["stuck"] for r in results)),
+                    unfinished_all_strands=int(sum(r.metrics["unfinished"] for r in results)),
                     replanning_s=t_replanned - t_start, simulation_s=t_simulated - t_replanned,
                     strand_replanning_s=float(max(r.metrics.get("strand_replanning_s", 0.0)
                                                   for r in results)),

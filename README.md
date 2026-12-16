@@ -31,8 +31,10 @@ uv run --with jupyter jupyter lab         # demos are in demos/
 (`rust/mobslim-hermes`) and `PSim` (`rust/mobslim-psim`) and the routers (`rust/mobslim-router`: Dijkstra/ALT and RAPTOR, plus activity-to-link snapping) are Rust
 extensions. They give the same results as the Python code, only faster.
 `DSim` (`rust/mobslim-dsim`, matsim-rust's parallel design, for
-comparison) exists only as a Rust kernel; its METIS partitioning needs the
-`metis` extra (`pymetis`).
+comparison) exists only as a Rust kernel; its passing links and kinematic
+waves are a second binary (`rust/mobslim-dsim-variants`, the same source),
+so that the default kernel runs alone in its own; its METIS partitioning
+needs the `metis` extra (`pymetis`).
 They need [cargo](https://rustup.rs):
 
 ```bash
@@ -60,10 +62,10 @@ print(result.metrics_frame()[["score_executed", "score_best", "car_travel_time"]
 ```
 
 ```
-it 0: score executed=68.263 best=68.263 stuck=0 car tt=1695s
-it 1: score executed=68.339 best=68.396 stuck=0 car tt=1668s
+it 0: score executed=68.263 best=68.263 unfinished=0 car tt=1695s
+it 1: score executed=68.339 best=68.396 unfinished=0 car tt=1668s
 ...
-it 19: score executed=69.966 best=71.956 stuck=0 car tt=1613s
+it 19: score executed=69.966 best=71.956 unfinished=0 car tt=1613s
 ```
 
 MobSlim logs its progress to the `mobslim` logger, so without

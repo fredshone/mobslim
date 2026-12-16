@@ -48,7 +48,7 @@ their output iterations only (``ControllerParams.link_times_interval``); see
 
 import math
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Any, Iterable, Optional, Union
 
 import numpy as np
 
@@ -73,6 +73,7 @@ from mobslim.experience import (
     ExperiencedLeg,
     ExperiencedPlan,
     ExperiencedRide,
+    is_stage_activity,
 )
 from mobslim.network import Network
 from mobslim.planbatch import PlanBatch
@@ -181,6 +182,10 @@ class Trajectories:
     # links entered per leg (a prefix of its route); derived from
     # link_enter when not given
     leg_entered: Optional[np.ndarray] = field(default=None, repr=False)
+    # walks to and from the network (a mobslim.mobsim._common.AccessEgress),
+    # inside the legs' departure and arrival; None: none. ``leg_distance`` is
+    # the vehicles' alone
+    access_egress: Optional[Any] = field(default=None, repr=False)
     _experienced: Optional[list] = field(default=None, repr=False)
 
     def __post_init__(self):
@@ -215,7 +220,7 @@ class Trajectories:
               network_modes=None, transit=None, ride_wait_start=None, ride_board=None,
               ride_alight=None, ride_trip=None, stop_arrival=None, stop_departure=None,
               transit_link_enter=None, act_xy=None, aggregate=None,
-              leg_entered=None) -> "Trajectories":
+              leg_entered=None, access_egress=None) -> "Trajectories":
         """Assemble from recorded values (lists or arrays).
 
         ``teleport_distance`` is per leg; it is used for teleported legs, and
@@ -226,6 +231,8 @@ class Trajectories:
         (a :class:`~mobslim.routing.traveltime.SparseAggregate`).
         ``link_enter`` may be ``None`` (link times not recorded) when
         ``leg_entered``, the links entered per leg, is given.
+        ``access_egress``: the legs' walks to and from the network, if any
+        (a :class:`~mobslim.mobsim._common.AccessEgress`).
         """
         if link_enter is not None:
             link_enter = np.asarray(link_enter, dtype=float)
@@ -284,6 +291,7 @@ class Trajectories:
             transit_modes=transit_modes,
             aggregate=aggregate,
             leg_entered=leg_entered,
+            access_egress=access_egress,
             **rides,
         )
 
@@ -346,8 +354,21 @@ class Trajectories:
                 "see ControllerParams.link_times_interval).")
         return self.link_enter
 
+    def vehicle_arrival(self) -> np.ndarray:
+        """Each leg's vehicle's arrival: :attr:`leg_arrival`, less the walk
+        from the network where the leg has one (``NaN`` if not arrived).
+
+        A person still walking from the network when the run ends
+        (``end_time``) has no arrival, so their route's last link is not
+        left here, though the compiled mobsims' in-sim sums
+        (:attr:`aggregate`) count it."""
+        ae = self.access_egress
+        if ae is None:
+            return self.leg_arrival
+        return np.where(ae.walks, self.leg_arrival - ae.egress_time, self.leg_arrival)
+
     def link_leave(self) -> np.ndarray:
-        """Leave time per route link: the next link's entry, or the leg's
+        """Leave time per route link: the next link's entry, or the vehicle's
         arrival for its last link. ``NaN`` if the link was not left."""
         enter = self._link_times()
         leave = np.full_like(enter, np.nan)
@@ -355,31 +376,41 @@ class Trajectories:
             leave[:-1] = enter[1:]
             ends = self.plans.route_offsets[1:]
             last = ends > self.plans.route_offsets[:-1]
-            leave[ends[last] - 1] = self.leg_arrival[last]
+            leave[ends[last] - 1] = self.vehicle_arrival()[last]
             leave[np.isnan(enter)] = np.nan
         return leave
 
     def travel_time_table(
-        self, network: Network, bin_size: Bins = DEFAULT_BIN_SIZE, horizon: float = DEFAULT_HORIZON
+        self, network: Network, bin_size: Bins = DEFAULT_BIN_SIZE, horizon: float = DEFAULT_HORIZON,
+        modes: Optional[Iterable[str]] = None,
     ) -> TravelTimeTable:
-        """Mean link travel times per entry-time bin (see :func:`travel_time_table`)."""
-        return self.traversal_aggregate(network, bin_size, horizon).table(network)
+        """Mean link travel times per entry-time bin (see :func:`travel_time_table`);
+        ``modes``: from the legs of these modes only (see :meth:`traversal_aggregate`)."""
+        return self.traversal_aggregate(network, bin_size, horizon, modes=modes).table(network)
 
     def traversal_aggregate(
         self, network: Network, bin_size: Bins = DEFAULT_BIN_SIZE, horizon: float = DEFAULT_HORIZON,
-        sparse: bool = False,
+        sparse: bool = False, modes: Optional[Iterable[str]] = None,
     ) -> Union["TraversalAggregate", SparseAggregate]:
         """Link traversal sums per entry-time bin (see
         :class:`~mobslim.routing.traveltime.TraversalAggregate`; ``sparse``:
         as a :class:`~mobslim.routing.traveltime.SparseAggregate`).
 
         A link is left when the next one on the route is entered, or at
-        arrival for a leg's last link. The mobsims that can sum traversals
+        the vehicle's arrival for a leg's last link. The mobsims that can sum traversals
         while simulating (asked with ``traversal_bins``) hand them over in
         :attr:`aggregate`, used when its bins are these; otherwise they are
         summed here from :attr:`link_enter`. Both give the same sums.
+
+        ``modes``: only the traversals of legs of these modes (no transit
+        vehicles), as MATSim's travel time calculator per mode
+        (``separateModes``); summed from :attr:`link_enter`, which the run
+        must have recorded.
         """
         n_bins = n_bins_of(bin_size, horizon)
+        if modes is not None:
+            agg = self._sum_traversals(network.n_links, n_bins, bin_size, frozenset(modes))
+            return agg.to_sparse() if sparse else agg
         tt = self.transit
         transit = tt is not None and tt.transit.params.learn_from_transit
         pre = self.aggregate
@@ -393,14 +424,20 @@ class Trajectories:
             agg.accumulate(*tt.link_traversals())
         return agg.to_sparse() if sparse else agg
 
-    def _sum_traversals(self, n_links: int, n_bins: int, bin_size: Bins) -> "TraversalAggregate":
+    def _sum_traversals(self, n_links: int, n_bins: int, bin_size: Bins,
+                        modes: Optional[frozenset] = None) -> "TraversalAggregate":
         agg = TraversalAggregate.empty(n_links, n_bins, bin_size)
         enter, links = self._link_times(), self.plans.route_links
         n = len(enter)
+        keep = None
+        if modes is not None:  # route links of legs of these modes
+            b = self.plans
+            leg_kept = b.mode_legs(modes)
+            keep = np.repeat(leg_kept, np.diff(b.route_offsets))
         # each leg's last link is left at the leg's arrival (as link_leave, chunk by chunk)
         offsets = self.plans.route_offsets
         has = offsets[1:] > offsets[:-1]
-        last, arrival = offsets[1:][has] - 1, self.leg_arrival[has]
+        last, arrival = offsets[1:][has] - 1, self.vehicle_arrival()[has]
         for s in range(0, n, TRAVERSAL_CHUNK):
             e = min(s + TRAVERSAL_CHUNK, n)
             leave = np.empty(e - s)
@@ -408,6 +445,8 @@ class Trajectories:
             leave[-1] = enter[e] if e < n else np.nan
             i, j = np.searchsorted(last, [s, e])
             leave[last[i:j] - s] = arrival[i:j]
+            if keep is not None:
+                leave[~keep[s:e]] = np.nan  # ignored, as incomplete traversals
             agg.accumulate(links[s:e], enter[s:e], leave)
         return agg
 
@@ -434,6 +473,9 @@ class Trajectories:
         rw, rbt, rat = (_none_list(self.ride_wait_start), _none_list(self.ride_board),
                         _none_list(self.ride_alight))
         rtrip, rdist = self.ride_trip.tolist(), self.ride_distance().tolist()
+        ae = self.access_egress
+        walks = [False] * b.n_legs if ae is None else ae.walks.tolist()
+        walk = None if ae is None else list(zip(ae.time.tolist(), ae.distance.tolist()))
         out = []
         for p in range(b.n_plans):
             a0, a1 = act_off[p], act_off[p + 1]
@@ -459,8 +501,10 @@ class Trajectories:
                     rides = tuple(
                         ExperiencedRide(rb[k], ra[k], rtrip[k], rw[k], rbt[k], rat[k], rdist[k])
                         for k in range(ro[leg], ro[leg + 1]) if rw[k] is not None)
-                elements.append(ExperiencedLeg(modes[leg], d, None if t != t else t, dist[leg],
-                                               tuple(links[r0:r]), rides))
+                arrived = t == t
+                elements.append(ExperiencedLeg(modes[leg], d, t if arrived else None, dist[leg],
+                                               tuple(links[r0:r]), rides,
+                                               walk[leg] if walks[leg] and arrived else None))
             out.append(ExperiencedPlan(tuple(elements), stuck[p]))
         return out
 
@@ -475,7 +519,11 @@ class TrajectoryCollector(EventHandler):
     It assumes the events follow the executed plans: persons end and start
     their planned activities in order and enter the links of their planned
     routes in order. Without ``transit`` it records the riders' rides but
-    ignores the vehicles' events.
+    ignores the vehicles' events. A trip MATSim splits into walks to and from
+    the network and the vehicle's leg, between stage activities (``"car
+    interaction"``), is one leg, from its first departure to its last
+    arrival; ``access_egress`` gives the walks (see
+    :class:`~mobslim.mobsim._common.AccessEgress`).
     """
 
     handles = (ActivityStart, ActivityEnd, PersonDeparture, PersonArrival,
@@ -483,16 +531,22 @@ class TrajectoryCollector(EventHandler):
                PersonEntersVehicle, PersonLeavesVehicle, VehicleArrivesAtFacility,
                VehicleDepartsAtFacility, TransitVehicleLinkEnter)
 
-    def __init__(self, network: Network, plans: PlanBatch, transit=None):
+    def __init__(self, network: Network, plans: PlanBatch, transit=None, access_egress=None,
+                 network_modes=None):
         self.network = network
+        # the modes driving the network (default: the link modes, less transit's)
+        self.network_modes = network_modes
         self.plans = plans
         self.transit = transit
+        self.access_egress = access_egress
+        self._modes = [plans.modes[c] for c in plans.leg_mode.tolist()]
         self.reset(0)
 
     def reset(self, iteration: int) -> None:
         b, nan = self.plans, math.nan
         self._act = b.act_offsets[:-1].tolist()  # current activity per person
         self._leg = [0] * b.n_plans
+        self._in_trip = [False] * b.n_plans  # departed, the next activity not started
         self._pos = [0] * b.n_plans  # next route link per person
         self._route_offsets = b.route_offsets.tolist()
         self._act_start = [nan] * b.n_acts
@@ -553,8 +607,12 @@ class TrajectoryCollector(EventHandler):
             self._enter[pos] = e.time
             self._pos[p] = pos + 1
         elif t is ActivityEnd:
-            self._act_end[self._act[p]] = e.time
+            if not is_stage_activity(e.act_type):
+                self._act_end[self._act[p]] = e.time
         elif t is PersonDeparture:
+            if self._in_trip[p]:  # the vehicle's leg, or the egress walk
+                return
+            self._in_trip[p] = True
             leg = self._act[p] - p
             self._leg[p] = leg
             self._dep[leg] = e.time
@@ -563,11 +621,15 @@ class TrajectoryCollector(EventHandler):
         elif t is PersonArrival:
             self._arr[self._leg[p]] = e.time
         elif t is ActivityStart:
+            if is_stage_activity(e.act_type):
+                return
+            self._in_trip[p] = False
             a = self._act[p] + 1
             self._act[p] = a
             self._act_start[a] = e.time
         elif t is Teleportation:
-            self._dist[self._leg[p]] = e.distance
+            if e.mode == self._modes[self._leg[p]]:  # not a walk to or from the network
+                self._dist[self._leg[p]] = e.distance
         elif t is PersonStuck:
             self._stuck[p] = True
 
@@ -576,14 +638,17 @@ class TrajectoryCollector(EventHandler):
             self.plans, self.network, act_start=self._act_start, act_end=self._act_end,
             leg_departure=self._dep, leg_arrival=self._arr, link_enter=self._enter,
             stuck=self._stuck, teleport_distance=self._dist,
-            **self._transit_kwargs(),
+            access_egress=self.access_egress, **self._transit_kwargs(),
+            **({} if self.network_modes is None or self.transit is not None
+               else {"network_modes": self.network_modes}),
         )
 
     def _transit_kwargs(self) -> dict:
         if self.transit is None:
             return {}
         modes = self.transit.params.passenger_modes
-        return dict(network_modes=self.network.modes - frozenset(modes), transit=self.transit,
+        net = self.network.modes if self.network_modes is None else self.network_modes
+        return dict(network_modes=net - frozenset(modes), transit=self.transit,
                     ride_wait_start=self._rw, ride_board=self._rb, ride_alight=self._ra,
                     ride_trip=self._rt, stop_arrival=self._stop_arr,
                     stop_departure=self._stop_dep, transit_link_enter=self._veh_enter)

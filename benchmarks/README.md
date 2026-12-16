@@ -180,3 +180,20 @@ uv run python -m benchmarks.mobsim_sweep                    # resumes; skips cel
 uv run python -m benchmarks.mobsim_sweep --variants hermes --grids 40
 uv run python -m benchmarks.mobsim_sweep_report
 ```
+
+## HermesSim kernel variants
+
+`benchmarks/kernel_bench.py` times HermesSim's compiled kernel alone (inputs
+built once, the fastest of `--repeat` runs) on an 80×80 grid at three
+congestion levels, for each variant it compiles: queue or kinematic waves,
+FIFO or passing. Save a run before changing the kernel and compare after,
+to check that a change to one variant leaves the others' speed alone:
+
+```bash
+uv run --no-sync python -m benchmarks.kernel_bench --save before
+# change and rebuild the kernel (uv sync --group docs --group rust)
+uv run --no-sync python -m benchmarks.kernel_bench --compare before
+```
+
+Adding kinematic waves left the queue variants within ±3% (run-to-run
+noise); with kinematic waves the kernel takes 21–32% longer.

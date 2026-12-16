@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -164,14 +165,39 @@ def matsim_scores(plans_path: Path) -> tuple[dict, dict]:
         for _, el in ET.iterparse(f, events=("end",)):
             if el.tag != "person":
                 continue
-            for plan in el.findall("plan"):
-                if plan.get("selected") == "yes":
+            plans = el.findall("plan")
+            for plan in plans:
+                # (an experienced plans file has one plan per person)
+                if plan.get("selected") == "yes" or len(plans) == 1:
                     scores[el.get("id")] = float(plan.get("score"))
                     for a in plan.iter("attribute"):
                         if a.get("name") == "scoreExplanation":
                             explanations[el.get("id")] = (a.text or "").strip()
             el.clear()
     return scores, explanations
+
+
+def matsim_experienced_scores(run_dir: Path, cfg: Optional[MatsimConfig] = None) -> dict:
+    """Each person's score in MATSim's last iteration: its experienced plan's
+    (``output_experienced_plans``), the score of that one execution, which is
+    what mobslim's scores of an executed day compare with. A plan's score in
+    ``output_plans`` may instead be averaged over iterations (the learning
+    rate, ``fractionOfIterationsToStartScoreMSA``), so it is used only where
+    it is the same: a run of one iteration with ``learningRate`` 1 (``cfg``:
+    the run's config, to check that)."""
+    path = Path(run_dir) / "output_experienced_plans.xml.gz"
+    if path.exists():
+        return matsim_scores(path)[0]
+    if cfg is None:
+        raise FileNotFoundError(f"{path} (set scoring.writeExperiencedPlans=true)")
+    first = int(cfg.get("controller", "firstIteration", "0"))
+    last = int(cfg.get("controller", "lastIteration", "10"))
+    lr = float(cfg.get("scoring", "learningRate") or cfg.get("planCalcScore", "learningRate") or 1)
+    if last != first or lr != 1:
+        raise FileNotFoundError(
+            f"{path}: needed (set scoring.writeExperiencedPlans=true); output_plans' scores are "
+            f"averaged over iterations here (iterations {first}..{last}, learningRate {lr})")
+    return matsim_scores(Path(run_dir) / "output_plans.xml.gz")[0]
 
 
 def run_l1(case: Case, force_matsim: bool = False) -> dict:
@@ -186,7 +212,8 @@ def run_l1(case: Case, force_matsim: bool = False) -> dict:
     params, unsupported = scoring_params(cfg)
     matsim_dir = run_matsim(cfg, out / "matsim", force=force_matsim)
     manifest = json.loads((matsim_dir / "manifest.json").read_text())
-    ref, explanations = matsim_scores(matsim_dir / "output_plans.xml.gz")
+    _, explanations = matsim_scores(matsim_dir / "output_plans.xml.gz")
+    ref = matsim_experienced_scores(matsim_dir, cfg)
 
     network = read_network_xml(cfg.input_path("network", "inputNetworkFile"))
     link_length = {str(i): float(x) for i, x in zip(network.link_ids, network.length)}
@@ -295,6 +322,9 @@ def run_l3(case: Case, force_matsim: bool = False) -> dict:
     unsupported = unsupported + unsupported_rp + unsupported_q
     last = int(cfg.get("controller", "lastIteration"))
     lr = float(cfg.get("scoring", "learningRate", "1.0"))
+    from mobslim.config.matsim import controller_params
+
+    msa_start = controller_params(cfg)[0].score_msa_start
     base_seed = int(cfg.get("global", "randomSeed", "4711"))
     counts_path = cfg.input_path("counts", "inputCountsFile")
     if counts_path is None and (case.config_path.parent / "counts100.xml").exists() \
@@ -312,21 +342,28 @@ def run_l3(case: Case, force_matsim: bool = False) -> dict:
         runtimes["matsim"].append(json.loads((run_dir / "manifest.json").read_text())["runtime_s"])
         series["matsim"].append(_matsim_series(run_dir))
         ev = events_io.read_events(run_dir / "output_events.xml.gz")
-        final["matsim"].append((events_io.link_traversals(ev), events_io.trips(ev), ev))
+        # the last iteration's executions (not plan scores, which may be averaged)
+        experienced = float(np.mean(list(matsim_experienced_scores(run_dir, mcfg).values())))
+        final["matsim"].append((events_io.link_traversals(ev), events_io.trips(ev), ev,
+                                experienced))
 
         scenario = mobslim_scenario(cfg, cfg.input_path("plans", "inputPlansFile"),
                                     keep_pt_routes=False)
         events_path = out / f"mobslim_seed{seed}.events.xml.gz"
+        # plan scores averaged as MATSim's (learning rate, then MSA), so the
+        # per-iteration score curves compare like with like
         controller = Controller(
             scenario, mobsim=MOBSIMS["qsim"](**kwargs), scorer=CharyparNagelScorer(params),
             strategies=manager, listeners=[_last_iteration_events(events_path)],
-            params=ControllerParams(iterations=last + 1, seed=seed, learning_rate=lr))
+            params=ControllerParams(iterations=last + 1, seed=seed, learning_rate=lr,
+                                    score_msa_start=msa_start))
         t0 = time.perf_counter()
         res = controller.run()
         runtimes["mobslim"].append(round(time.perf_counter() - t0, 1))
         series["mobslim"].append(_mobslim_series(res.metrics))
         ev = events_io.read_events(events_path)
-        final["mobslim"].append((events_io.link_traversals(ev), events_io.trips(ev), ev))
+        final["mobslim"].append((events_io.link_traversals(ev), events_io.trips(ev), ev,
+                                 res.metrics[-1]["score_experienced"]))
 
     # per-iteration curves: mean, sd, min, max over seeds
     curves = {}
@@ -339,9 +376,10 @@ def run_l3(case: Case, force_matsim: bool = False) -> dict:
     # final iteration: distribution over seeds, and link volumes pairwise
     def final_stats(side):
         rows = []
-        for trav, trips, ev in final[side]:
+        for trav, trips, ev, experienced in final[side]:
             tt = trips["arrival"] - trips["departure"]
-            row = {"trip_tt_mean_s": float(tt.mean()), "trips": int(len(trips))}
+            row = {"trip_tt_mean_s": float(tt.mean()), "trips": int(len(trips)),
+                   "score_experienced": experienced}
             for mode, share in trips["mode"].value_counts(normalize=True).items():
                 row[f"trip_share_{mode}"] = float(share)
             if counts:

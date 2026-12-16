@@ -1,15 +1,36 @@
 """Per-iteration summary metrics computed from scores and trajectories."""
 
+from typing import Optional
+
 import numpy as np
 
 from mobslim.population import Population
 from mobslim.trajectories import Trajectories
 
 
-def iteration_metrics(iteration: int, population: Population, trajectories: Trajectories) -> dict:
-    """Score statistics (MATSim's ``scorestats``) plus per-mode leg statistics."""
+def iteration_metrics(iteration: int, population: Population, trajectories: Trajectories,
+                      new_plans: Optional[np.ndarray] = None,
+                      experienced: Optional[np.ndarray] = None) -> dict:
+    """Score statistics (MATSim's ``scorestats``), unfinished plans and
+    per-mode leg statistics.
+
+    **Unfinished plans** are those still under way when the simulation
+    ended (MATSim's ``stuckAndAbort``: at the end time, or in a gridlock
+    with no stuck time). ``new_plans`` (bool per person: executing a plan
+    for the first time, an innovation) splits them: ``unfinished`` counts
+    them all, ``unfinished_selected_share`` is the share of the plans run
+    again (already scored) that did not finish, ``unfinished_innovating_share``
+    the share of the new plans (0 without any, so rows compare equal).
+    Without ``new_plans`` every plan counts as selected.
+
+    ``experienced``: this iteration's scores of the executed plans, before
+    they are stored (MATSim's experienced plans); ``score_experienced`` is
+    their mean. ``score_executed`` is the mean of the selected plans' stored
+    scores, as MATSim's ``scorestats`` (after any score averaging)."""
     row = score_metrics(iteration, population)
-    row["stuck"] = int(trajectories.stuck.sum())
+    if experienced is not None:
+        row["score_experienced"] = _mean(np.asarray(experienced, dtype=float))
+    row.update(unfinished_metrics(trajectories.stuck, new_plans))
 
     # per mode, over completed legs
     b = trajectories.plans
@@ -28,6 +49,17 @@ def iteration_metrics(iteration: int, population: Population, trajectories: Traj
     if trajectories.transit is not None:
         row.update(pt_metrics(trajectories))
     return row
+
+
+def unfinished_metrics(unfinished: np.ndarray, new_plans: Optional[np.ndarray] = None) -> dict:
+    """``unfinished`` and its shares among selected and innovating plans
+    (see :func:`iteration_metrics`)."""
+    unfinished = np.asarray(unfinished, dtype=bool)
+    new = np.zeros(len(unfinished), dtype=bool) if new_plans is None else np.asarray(new_plans, dtype=bool)
+    old = ~new
+    return {"unfinished": int(unfinished.sum()),
+            "unfinished_selected_share": float(unfinished[old].mean()) if old.any() else 0.0,
+            "unfinished_innovating_share": float(unfinished[new].mean()) if new.any() else 0.0}
 
 
 def score_metrics(iteration: int, population: Population) -> dict:

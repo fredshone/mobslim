@@ -212,9 +212,11 @@ Hermes and MobSlim's HermesSim, PSim and DSim). At the busiest minute, 17:01,
     teleported along their routes, as MATSim does for network modes that are
     not main modes;
   * MATSim's default queue dynamics (FIFO links), not Open Berlin's kinematic
-    waves and passing queues, which MobSlim's mobsims do not have;
+    waves and passing queues (MobSlim's mobsims now have both, but MATSim's
+    Hermes has neither);
   * the access and egress walks of each trip are folded into its leg, so
-    MobSlim starts the leg on the activity's link;
+    MobSlim starts the leg on the activity's link (these runs predate
+    MobSlim's walks to and from the network);
   * about 361 bike and ride legs whose activities are on links their mode
     cannot use are re-routed by MobSlim from the nearest node of that mode's
     network;

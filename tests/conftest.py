@@ -86,6 +86,10 @@ def make_mobsim(kind=None, weights=None, **config):
     """``weights``: per-person mobsim weights (an array), passed as the
     mobsim's ``weights`` callable."""
     cls, cfg = MOBSIMS[kind or DEFAULT_MOBSIM]
+    if (kind or DEFAULT_MOBSIM) == "dsim" and not dsim.variants_available() and (
+            config.get("link_dynamics", "fifo") != "fifo"
+            or config.get("traffic_dynamics", "queue") != "queue"):
+        pytest.skip("mobslim_dsim_variants (DSim's passing links and kinematic waves) not built")
     if weights is None:
         return cls(cfg(**config))
     return cls(cfg(**config), weights=lambda scenario: weights)
@@ -139,7 +143,8 @@ def transit_grid(seed=1, vehicles="network", blocking=False, size=6, persons=400
         if link not in stops:
             (u, v) = link
             stops[link] = f"S{u}-{v}"
-            b.stop(stops[link], v[1] * 200.0, v[0] * 200.0, link=link, blocking=blocking)
+            b.stop(stops[link], v[1] * 200.0, v[0] * 200.0, link=link, blocking=blocking,
+                   attributes={"zone": f"{v[0] // 3}{v[1] // 3}"})  # 3x3-node fare zones
         return stops[link]
 
     lines = []

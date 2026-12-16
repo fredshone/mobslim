@@ -163,7 +163,7 @@ class _Resolver:
             value = self.coerce(p, value, path)
             self.defaults[path] = value
             return value
-        if isinstance(raw, dict) and p.type != "strlist":
+        if isinstance(raw, dict) and p.type not in ("strlist", "strmap", "table"):
             if not p.filterable:
                 self.error(path, "cannot vary by person (a plain value is needed here)")
                 return None
@@ -234,9 +234,17 @@ class _Resolver:
             bad = not isinstance(v, list) or not all(isinstance(x, str) for x in v)
             if not bad:
                 v = list(v)
+        elif t == "strmap":
+            bad = not isinstance(v, dict) or not all(
+                isinstance(k, str) and isinstance(x, str) for k, x in v.items())
+            if not bad:
+                v = dict(v)
+        elif t == "table":
+            return self.table(p, v, path)
         if bad:
             kind = {"float": "a number", "int": "an integer", "bool": "true or false",
                     "str": "a string", "path": "a path", "strlist": "a list of strings",
+                    "strmap": "a mapping of strings to strings",
                     "time": "seconds or HH:MM:SS"}[t]
             self.error(path, f"expected {kind}, got {original!r}")
             return None
@@ -246,6 +254,28 @@ class _Resolver:
                 v < p.min or (p.min_exclusive and v == p.min)):
             self.error(path, f"expected a value {'>' if p.min_exclusive else '>='} {p.min}, got {v!r}")
         return v
+
+    def table(self, p: Param, v, path: str):
+        if not isinstance(v, list):
+            self.error(path, f"expected a list of rows ({', '.join(p.columns)}), got {v!r}")
+            return None
+        rows = []
+        for i, row in enumerate(v):
+            rp = f"{path}[{i}]"
+            if not isinstance(row, dict) or set(row) != set(p.columns):
+                self.error(rp, f"a row is a mapping with exactly {', '.join(p.columns)}, got {row!r}")
+                continue
+            out = {}
+            for k in p.columns:
+                x = row[k]
+                if isinstance(x, str) and x.strip().lower() in ("inf", "+inf", ".inf"):
+                    x = math.inf
+                if isinstance(x, bool) or not isinstance(x, (int, float)):
+                    self.error(f"{rp}.{k}", f"expected a number, got {x!r}")
+                    continue
+                out[k] = float(x)
+            rows.append(out)
+        return rows
 
     # -- containers
     def _unknown(self, raw: dict, valid, path: str, what="parameter") -> None:
@@ -404,7 +434,26 @@ class MobslimConfig:
         for name, mode in v["modes"].items():
             if name in v["transit"]["passenger_modes"]:
                 problems.append(f"modes.{name}: a transit mode cannot be teleported")
+        for name in v["scoring"]["fares"]["rules"]:
+            try:
+                self._fare_rule(name)
+            except (ValueError, TypeError) as e:
+                problems.append(f"scoring.fares.rules.{name}: {e}")
         return problems
+
+    def _fare_rule(self, name):
+        from mobslim.scoring import DistanceClass, FareRule, ZonePrice
+
+        r = self.values["scoring"]["fares"]["rules"][name]
+        if r["type"] is None or any(x is None for x in (r["classes"], r["zone_prices"])):
+            return None  # reported already
+        return FareRule(r["type"], name=name, price=r["price"], distance=r["distance"],
+                        classes=tuple(DistanceClass(**c) for c in r["classes"]),
+                        zone_prices=tuple(ZonePrice(int(z["zones"]), z["price"])
+                                          for z in r["zone_prices"]),
+                        zone_attribute=r["zone_attribute"], min_fare=r["min_fare"],
+                        modes=tuple(r["modes"]), zones=tuple(r["zones"]),
+                        transaction_partner=r["transaction_partner"])
 
     # -- logging and output
     def log_defaults(self) -> None:
@@ -472,7 +521,10 @@ class MobslimConfig:
         population = read_population(v["inputs"]["plans"], network, keep_routes=True,
                                      attributes_file=v["inputs"]["person_attributes"],
                                      transit_schedule=transit)
-        return Scenario(network, population, teleported_modes=teleported, transit=transit)
+        routed = v["routing"]["network_modes"]
+        return Scenario(network, population, teleported_modes=teleported, transit=transit,
+                        network_routed_modes=None if routed is None else frozenset(routed),
+                        travel_time_sources=v["travel_time"]["sources"])
 
     def filtered_values(self):
         """``[(path, Filtered)]`` of every per-person value with rules."""
@@ -521,14 +573,46 @@ class MobslimConfig:
                     if bad:
                         problems.append(f"replanning.strategy_sets.{name}[{i}].modes: unknown "
                                         f"mode(s) {', '.join(map(repr, bad))}")
+        sources = v["travel_time"]["sources"]
+        for mode, source in (sources or {}).items():
+            for m in dict.fromkeys((mode, source)):
+                if not known.is_network_mode(m):
+                    problems.append(f"travel_time.sources.{mode}: '{m}' is not a network mode")
         explicit_paths = self._explicit_paths()
         for name in v["modes"]:
             explicit = any(k.startswith(f"modes.{name}.") for k in explicit_paths)
             if explicit and known.is_network_mode(name):
                 problems.append(f"modes.{name}: '{name}' is a network mode; max_speed and "
                                 "teleporting are only supported for teleported modes so far")
+        problems += self._precheck_fares(scenario)
         if problems:
             raise ConfigError(problems, str(self.source or "mobslim config"))
+
+    def _precheck_fares(self, scenario) -> list[str]:
+        rules = self.values["scoring"]["fares"]["rules"]
+        if not rules:
+            return []
+        if scenario.transit is None:
+            return ["scoring.fares: fares are configured but the scenario has no transit"]
+        s = scenario.transit.schedule
+        problems = []
+        for name, r in rules.items():
+            bad = [m for m in r["modes"] if m not in s.modes]
+            if bad:
+                problems.append(f"scoring.fares.rules.{name}.modes: no transit route has mode(s) "
+                                f"{', '.join(map(repr, bad))} (route modes: {', '.join(s.modes)})")
+            a = r["zone_attribute"]
+            if a is not None and a not in s.stop_attributes:
+                have = ", ".join(map(repr, s.stop_attributes)) or "none"
+                problems.append(f"scoring.fares.rules.{name}.zone_attribute: no transit stop has "
+                                f"attribute {a!r} (stop attributes: {have})")
+            elif a is not None and r["zones"]:
+                known = {str(z) for z in s.stop_attributes[a] if z is not None}
+                bad = [z for z in r["zones"] if z not in known]
+                if bad:
+                    problems.append(f"scoring.fares.rules.{name}.zones: no stop is in zone(s) "
+                                    f"{', '.join(map(repr, bad))}")
+        return problems
 
     def _explicit_paths(self):
         """Leaf paths that were configured (not defaults)."""
@@ -580,7 +664,8 @@ class MobslimConfig:
             marginal_utility_of_waiting_pt=waiting_pt,
             utility_of_line_switch=plain(s["utility_of_line_switch"]),
             late_arrival=plain(s["late_arrival"]), early_departure=plain(s["early_departure"]),
-            waiting=plain(s["waiting"]), marginal_utility_of_money=plain(s["marginal_utility_of_money"]))
+            waiting=plain(s["waiting"]), marginal_utility_of_money=plain(s["marginal_utility_of_money"]),
+            fare_factor=plain(s["fare_factor"]))
 
     def scoring_rules(self) -> list[tuple[str, Filtered]]:
         """``[(scoring field path, Filtered)]`` for the per-person scoring values."""
@@ -588,14 +673,15 @@ class MobslimConfig:
         names = {"waiting_pt": "marginal_utility_of_waiting_pt"}
         out = []
         for key in ("performing", "late_arrival", "early_departure", "waiting", "waiting_pt",
-                    "utility_of_line_switch", "marginal_utility_of_money", "stuck_penalty"):
+                    "utility_of_line_switch", "marginal_utility_of_money", "stuck_penalty",
+                    "fare_factor"):
             value = s[key]
             if key == "waiting_pt" and value is None:
                 value = s["modes"]["pt"]["marginal_utility_of_traveling"]  # follows pt's rules
             if has_rules(value):
                 out.append((names.get(key, key), value))
         for kind in ("modes", "activities"):
-            for name, params in s[kind].items():
+            for name, params in s[kind].items():  # (fares are never per person)
                 for key, value in params.items():
                     if has_rules(value):
                         out.append((f"{kind}.{name}.{key}", value))
@@ -606,7 +692,18 @@ class MobslimConfig:
 
         rules = self.scoring_rules()
         return CharyparNagelScorer(self.scoring_params(),
-                                   person_rules=[ConfigScoringRules(rules)] if rules else ())
+                                   person_rules=[ConfigScoringRules(rules)] if rules else (),
+                                   fares=self.fares())
+
+    def fares(self):
+        """The configured pt fares (:class:`~mobslim.scoring.Fares`), or ``None``."""
+        from mobslim.scoring import Fares
+
+        f = self.values["scoring"]["fares"]
+        if not f["rules"]:
+            return None
+        return Fares(tuple(self._fare_rule(name) for name in f["rules"]),
+                     cap_factor=f["cap_factor"], daily_cap=f["daily_cap"])
 
     def mobsim(self):
         from mobslim.mobsim import (
@@ -629,6 +726,7 @@ class MobslimConfig:
                       effective_cell_size=m["effective_cell_size"])
         common.update({k: m[k] for k in ("continuous_time", "junction_delays", "rounding")
                        if m[k] is not None})
+        common.update(link_dynamics=m["link_dynamics"], traffic_dynamics=m["traffic_dynamics"])
         if m["type"] == "hermes":
             return HermesSim(HermesSimParams(**common, backend=m["hermes_backend"]))
         if m["type"] == "agentsim":
@@ -670,9 +768,12 @@ class MobslimConfig:
         from mobslim.controller import ControllerParams
 
         run, tt = self.values["run"], self.values["travel_time"]
+        frac = self.values["scoring"]["average_from"]
         return ControllerParams(
             iterations=run["iterations"], seed=run["seed"],
             learning_rate=self.values["scoring"]["learning_rate"],
+            # as MATSim: int((last - first) * fraction + first), from 0
+            score_msa_start=None if frac is None else int((run["iterations"] - 1) * frac),
             travel_time_bin_size=tt["bin_size"], travel_time_horizon=tt["horizon"],
             travel_time_off_peak_bin_size=tt["off_peak_bin_size"],
             travel_time_peak=(tt["peak_start"], tt["peak_end"]),
@@ -813,7 +914,8 @@ def _strategy(s: dict):
     if name == "subtour_mode_choice":
         return PlanStrategy(RandomSelector(), [
             SubtourModeChoice(s["modes"], s["chain_based_modes"], s["consider_car_availability"],
-                              s["proba_single_trip"], availability_attribute=CAR_AVAILABILITY),
+                              s["proba_single_trip"], availability_attribute=CAR_AVAILABILITY,
+                              behavior=s["behavior"], on_mixed=s["on_mixed"]),
             Reroute()])
     raise KeyError(name)  # pragma: no cover - the schema lists every name
 

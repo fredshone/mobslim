@@ -99,7 +99,7 @@ Per iteration (`Controller.run`):
 | `PlanStore` | `planstore` | Every stored plan as CSR columns (the `PlanBatch` layout plus route times and distances). Immutable, append-only snapshots sharing buffers; `take(rows)` gathers a `PlanBatch`, `compact(rows)` drops unused rows. `Population.replace` appends only new plans and compacts when more than half the rows are unused |
 | `PersonAttributes` | `attributes` | Per-person attributes as columns (one read-only numpy array per attribute, row = person index; `NaN`/`None` = missing). `population.attributes`; read from MATSim `<attributes>`, `plans_v4` person fields or an `objectAttributes` file. `to_frame()` gives a pandas `DataFrame`. Kept by every derived population; not part of `Person` |
 | `Scenario(network, population, teleported_modes)` | `scenario` | Everything a mobsim needs |
-| `Modes(network, teleported)` | `modes` | The one answer to "network or teleported, and how long?"; built once as `scenario.modes` and shared by the mobsim, preparation and `ReplanningContext.modes` |
+| `Modes(network, teleported)` | `modes` | The one answer to "network or teleported, and how long?"; built once as `scenario.modes` and shared by the mobsim, preparation and `ReplanningContext.modes`. `network_routed` (`Scenario.network_routed_modes`, MATSim's `routing.networkModes`) limits the network modes to those listed, so a mode links allow can still be teleported |
 | `PlanBatch` | `planbatch` | Plans as flat arrays: activities, legs and route links in contiguous slices located by offsets (CSR); activity types and modes as codes; `NaN` for missing times. What a mobsim executes. Route validation is one vectorised pass (`invalid_legs`) |
 | `Trajectories` | `trajectories` | The mobsim's output, aligned with the `PlanBatch`: `act_start`/`act_end` per activity, `leg_departure`/`leg_arrival`/`leg_distance`/`leg_entered` (links entered) per leg, `link_enter` per route link (`None` when not recorded), `stuck` per person, and the link travel-time sums (`aggregate`) when the mobsim built them; `NaN` = did not happen |
 | `ExperiencedPlan` | `experience` | What actually happened, as objects: activity start/end, leg departure/arrival, distance, links, `stuck`. Built from `Trajectories` on request (and cached) |
@@ -475,7 +475,9 @@ gives HermesSim's results.
 #### DSim: matsim-rust's design, for comparison
 
 `DSim` (`mobsim/dsim.py`, Rust kernel `rust/mobslim-dsim`, no Python
-kernel) reimplements the parallel design of
+kernel; passing links and kinematic waves in `rust/mobslim-dsim-variants`,
+the same source built with its `variants` feature, because the default
+kernel runs 8-20% faster in a binary of its own) reimplements the parallel design of
 [matsim-rust](https://github.com/matsim-vsp/matsim-rust) from its
 documentation (no code taken: it is GPL-3.0), so the two designs can be
 compared on the same plans:
@@ -610,6 +612,22 @@ RouterFactory = Callable[[Network, str, TravelTime], Router]
   so the sums are exact in any order). The Python mobsims take the request
   and leave the summing to the trajectories. The accumulator is one Rust
   source shared by the three kernels (`rust/shared/traversal_sums.rs`).
+* **Travel times per mode.** By default one table, learned from every
+  vehicle, routes every network mode. `Scenario.travel_time_sources` (MATSim's
+  `travelTimeCalculator.separateModes` with `analyzedModes`, plus a run's
+  travel time bindings) maps a routed mode to the mode whose vehicles' times
+  it uses, e.g. `{"car": "car", "ride": "car", "truck": "truck", "freight":
+  "truck"}` for Open Berlin. The controller then records link entry times
+  every iteration and learns one table per source from that mode's legs
+  only (`Trajectories.traversal_aggregate(..., modes=...)`), handing
+  replanning a `ModeTravelTimes`; `ReplanningContext.router(mode)` picks the
+  mode's table, and a network mode with no source routes at its free-flow
+  times (as MATSim's modes outside `analyzedModes`). The in-sim sums are not
+  split by mode, so this costs the per-mode summing: about 0.5 s an
+  iteration on Open Berlin 1% (5.6 s against 5.0 s). The MATSim loader keeps
+  the shared table where the two agree (`separateModes=false`, or one
+  analyzed mode that is the only network and simulated mode). Weave
+  supports only the shared table.
 * Routers read the table one time bin at a time as a tuple of Python floats.
   These tuples are built lazily per bin, and identical bins (e.g. free-flow
   nights) share one tuple, so memory grows with the number of distinct bins
@@ -713,6 +731,8 @@ against MATSim 2025.0, see `verification/`):
 * overnight wrap of first and last activity when their types match;
 * per-mode `constant + β_travel · hours + (β_dist + money rate · β_money) · meters`,
   plus daily constants per used mode;
+* pt fares per trip (`scoring.fares`: flat, distance, zone rules, chained;
+  daily caps), paid at `fare_factor · β_money`;
 * `stuck_penalty` for agents that did not finish.
 
 Person attributes reach scorers through `score_all`: a scorer whose
@@ -738,8 +758,9 @@ the number of sets or rules. The per-plan `score(plan, params=...)` is the
 plain-Python reference the tests compare against, and `transit_weights`
 derives per-person router weights from the same `PersonParams`.
 
-Not modelled: money events (tolls, fares). They belong in new `Scorer`
-implementations or new parameters.
+Pt fares are computed from trajectories when scoring (and, only if a
+handler wants them, as `PersonMoney` events after the mobsim); mobsims and
+routers never see them. Not modelled: tolls.
 
 ### 3.6 Replanning (`replanning`)
 
@@ -772,7 +793,23 @@ travel to worker processes with the context, pickled once per call.
   switching rule), `WorstScoreSelector` (for removal). All except
   `KeepSelectedSelector` and `WorstScoreSelector` try unscored plans first.
 * **Modules**: `Reroute` (time-aware, uses learned travel times),
-  `TimeAllocationMutator`, and `ChangeTripMode` (combine it with `Reroute`).
+  `TimeAllocationMutator`, `ChangeTripMode` and `SubtourModeChoice`
+  (combine them with `Reroute`).
+* **`SubtourModeChoice`** is MATSim's `ChooseRandomLegModeForSubtour`, with
+  subtours found as `TripStructureUtils.getSubtoursFromTrips` does (each
+  with its parent; an open plan gets an open root). `behavior`:
+  `"betweenAllAndFewerConstraints"` (the default here, and Open Berlin's and
+  Open Kelheim's; MATSim's own default is the other, and its configs are read
+  as written) also offers the whole day when no subtour covers it and open
+  subtours, lets top-level subtours move a chain-based vehicle, excludes only
+  a mode every trip already uses, and changes every trip of the subtour. As
+  MATSim, switching a subtour that mixes a chain-based and another mode
+  among its own trips raises; `on_mixed="skip"` leaves such subtours out (28
+  persons in Open Berlin 1%'s initial plans, 11 in Open Kelheim 25%'s, have
+  one that could be picked). `"fromSpecifiedModesToSpecifiedModes"`: closed
+  subtours only, vehicles never moved, the first trip's mode excluded, and
+  only trips of the listed modes changed. Locations are coordinates, else
+  links, else nodes; `coordDistance` is not read.
 * **`PlanStrategy(selector, modules)`**: selection-only without modules;
   with modules it copies the selected plan through them and adds the result as
   a new, unscored, selected plan.
@@ -805,7 +842,17 @@ Controller(scenario, *, mobsim=QSim(), scorer=CharyparNagelScorer(),
            router_factory=DijkstraRouter, listeners=(), params=ControllerParams())
 ```
 
-* `ControllerParams`: `iterations`, `seed`, `learning_rate`,
+* **Scores stored and scores experienced.** A plan's stored score follows
+  its executions as MATSim's `NewScoreAssignerImpl`: the learning rate, then
+  from `score_msa_start` (MATSim's `fractionOfIterationsToStartScoreMSA`,
+  read from its configs) the mean of its executions since
+  (`ScoreAveraging`; plans followed by person and plan-store row, through
+  compactions). `score_executed` (and best, worst, average) are stored plan
+  scores, as MATSim's `scorestats`; `score_experienced` is the mean of the
+  iteration's own executions, as MATSim's experienced plans. Compare one
+  execution with experienced plans, and stored scores only with stored
+  scores averaged the same way.
+* `ControllerParams`: `iterations`, `seed`, `learning_rate`, `score_msa_start`,
   `travel_time_bin_size`, `travel_time_horizon`, `output_dir`,
   `write_events_interval`, `link_times_interval` (iterations that record
   per-link entry times besides the last; see 3.2),
@@ -932,8 +979,12 @@ next step lazily (`_depart`, `_try_leave`), which is where such a hook would go.
   the runners' batch routing and `route_scenario` honour them; a stored
   plan shared by persons with different weights is split. Every mobsim
   runs transit, with every timing setting.
-* Car-type vehicles are 1 PCU; transit vehicles use their type's PCE.
-* Scoring omits money events (see 3.5).
+* Each network leg drives its own vehicle: its mode's PCE and maximum speed
+  (`Scenario.mode_pce`, `mode_max_speeds`), or the person's own
+  (`person_pce`, `person_vehicle_speeds`); 1 PCE and the links' free speeds
+  by default. Transit vehicles use their type's PCE. Passengers take one
+  place each (times their weight).
+* Scoring has pt fares but no tolls (see 3.5).
 * Blocked departures onto a full link wait in a FIFO line per link, and only
   its front counts stuck time (MATSim's departure buffer). The departure
   link itself is not traversed, so its flow capacity is not used.
@@ -950,6 +1001,6 @@ next step lazily (`_depart`, `_try_leave`), which is where such a hook would go.
 4. Transit: done in every mobsim (and every kernel), with every timing
    setting, with RAPTOR in Python and Rust, and checked against Java MATSim
    on pt-tutorial (`verification/`).
-5. Money events in scoring, and `SubtourModeChoice`.
+5. Tolls in scoring. (Pt fares and `SubtourModeChoice`: done.)
 6. Validation against Java MATSim: done for equil and pt-tutorial
    (`verification/`); open gaps are listed in `verification/reports/latest.md`.

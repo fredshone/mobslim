@@ -9,7 +9,12 @@ the partitions in parallel.
 
 The queue model is MATSim's (and the QSim's): free-speed time, flow capacity
 with exact fractional headways (HermesSim's whole-second rule), storage
-capacity and spillback, FIFO links, and stuck time. What makes it parallel is
+capacity and spillback, FIFO links (or passing, ``link_dynamics``, as
+HermesSim's), queue or kinematic-wave traffic dynamics
+(``traffic_dynamics``, as HermesSim's: see below), and stuck time; each leg's vehicle has its PCE and maximum
+speed, and legs may walk to and from the network, as in HermesSim (a walk
+that takes time ends in a later second, as a message; one of 0 s happens at
+once). What makes it parallel is
 *where* each decision is taken and *when* its effects become visible:
 
 * **A node decides every move through it.** In each step, a node takes the
@@ -26,6 +31,11 @@ capacity and spillback, FIFO links, and stuck time. What makes it parallel is
 * **Storage is owned by a link's from-node**, the only node that fills it.
   Space a vehicle frees by leaving a link reaches that node at the end of
   the step, so it can be reused from the next second.
+* **Kinematic waves**: a link's holes and inflow capacity are owned with
+  its storage by its from-node. The space a vehicle frees reaches that node
+  as a hole, ``max(hole time, 1)`` seconds after the vehicle left; a refused
+  source wakes its node again when the link may next take it (a hole back,
+  or the inflow capacity refilled). Departures face storage only.
 * **Each link takes at least one second**, so a vehicle crosses at most one
   node per step. A person who arrives late for an activity leaves at once,
   as in MATSim, if its next leg departs from the node it arrived at (the
@@ -70,14 +80,24 @@ import numpy as np
 
 from mobslim.events import EventsManager
 from mobslim.mobsim import hermes
-from mobslim.mobsim._common import check_timing, validate
+from mobslim.mobsim._common import (
+    Inflow,
+    check_link_dynamics,
+    check_timing,
+    check_traffic_dynamics,
+    inflow_ready,
+    link_queue,
+    validate,
+)
 from mobslim.mobsim.base import checked_weights, person_weights
 from mobslim.mobsim.hermes import (
+    EV_ACCESS,
     EV_ACT_END,
     EV_ACT_START,
     EV_ARRIVAL,
     EV_DEPARTURE,
     EV_DRIVER_START,
+    EV_EGRESS,
     EV_ENTER_VEH,
     EV_LEAVE_VEH,
     EV_LINK_ENTER,
@@ -112,6 +132,7 @@ BACKENDS = ("auto", "rust", "python")
 
 # agenda entry kinds: persons (and trip starts, as persons n_plans + trip)
 _ACT_END, _TELEPORT_ARRIVE, _ACT_START, _PAX_AT_STOP, _PAX_ARRIVE, _TRIP_START = range(6)
+_ACCESS_DONE, _EGRESS_DONE = 6, 7
 # trip tasks, run by the node where the trip is
 _STOP_ARRIVE, _STOP_DEPART, _DOOR_OPEN, _ALIGHT_DONE, _BOARD_DONE, _DOOR_CLOSE = range(6)
 # doors of a trip in network mode
@@ -150,8 +171,12 @@ class PSimParams:
     continuous_time: bool = False
     junction_delays: bool = False
     rounding: str = "nearest"
+    link_dynamics: str = "fifo"  # or "passing" (see HermesSimParams)
+    traffic_dynamics: str = "queue"  # or "kinematic_waves" (see the module notes)
 
     def __post_init__(self):
+        check_link_dynamics("PSim", self.link_dynamics)
+        check_traffic_dynamics("PSim", self.traffic_dynamics)
         if self.backend not in BACKENDS:
             raise ValueError(f"backend must be one of {BACKENDS}, not {self.backend!r}.")
         if not self.stuck_time > 0:
@@ -217,7 +242,7 @@ class PSim:
         cfg = self.params
         if cfg.validate_routes:
             validate(scenario, plans)
-        inputs, tele_distance = psim_inputs(scenario, plans, cfg, _event_mask(events))
+        inputs, legs = psim_inputs(scenario, plans, cfg, _event_mask(events))
         w = checked_weights(weights, plans.n_plans)
         if w is not None:
             inputs["plan_weight"] = w
@@ -229,10 +254,10 @@ class PSim:
             out = _rust.run(**inputs, node_part=np.asarray(node_part, dtype=np.int64),
                             n_parts=int(np.max(node_part, initial=0)) + 1, **(bins or {}),
                             link_times=bool(link_times))
-            return kernel_results(scenario, plans, events, inputs, tele_distance, out,
+            return kernel_results(scenario, plans, events, inputs, legs, out,
                                   traversal_bins, link_times)
         out = run_kernel(**inputs)
-        return kernel_results(scenario, plans, events, inputs, tele_distance, out)
+        return kernel_results(scenario, plans, events, inputs, legs, out)
 
 
 # ---------------------------------------------------------------- inputs
@@ -248,15 +273,17 @@ TRANSIT_KEYS = (
 
 
 def psim_inputs(scenario: Scenario, plans: PlanBatch, cfg: PSimParams,
-                    event_mask: int) -> tuple[dict, np.ndarray]:
-    """The kernel's keyword arguments (without the partition), plus each
-    leg's teleport distance."""
-    h, tele_distance = kernel_inputs(scenario, plans, cfg, event_mask)
+                    event_mask: int) -> tuple[dict, "hermes.KernelLegs"]:
+    """The kernel's keyword arguments (without the partition), and what else
+    the run needs of the legs (see :func:`~mobslim.mobsim.hermes.kernel_inputs`)."""
+    h, legs = kernel_inputs(scenario, plans, cfg, event_mask)
     net = scenario.network
     inputs = {k: h[k] for k in (
         "free_steps", "headway", "storage", "act_offsets", "act_end_time", "act_duration",
         "leg_network", "leg_teleport_steps", "route_offsets", "route_links", "stuck_time",
-        "end_time", "event_mask", "junction_delay", "person_pce") + TRANSIT_KEYS}
+        "end_time", "event_mask", "junction_delay", "leg_pce", "leg_class", "class_free_steps",
+        "leg_access_steps", "leg_egress_steps", "passing", "kw", "hole_steps",
+        "inflow_headway") + TRANSIT_KEYS}
     inputs["link_from"] = net.from_node.astype(np.int64)
     inputs["link_to"] = net.to_node.astype(np.int64)
     inputs["n_nodes"] = int(net.n_nodes)
@@ -264,7 +291,7 @@ def psim_inputs(scenario: Scenario, plans: PlanBatch, cfg: PSimParams,
     inputs["rs_node"] = stop_nodes(scenario)
     if max(net.n_nodes, plans.n_acts) >= MAX_INDEX:
         raise ValueError(f"PSim supports fewer than {MAX_INDEX} nodes and activities.")
-    return inputs, tele_distance
+    return inputs, legs
 
 
 def activity_owners(plans: PlanBatch, net: Network, leg_network: np.ndarray) -> np.ndarray:
@@ -311,7 +338,9 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
                trip_link_steps, trip_capacity, trip_pce, trip_access_steps,
                trip_egress_steps, trip_parallel, door_open_steps, door_close_steps,
                trip_network, rs_network,
-               rs_node, junction_delay=0, person_pce=None, plan_weight=None):
+               rs_node, junction_delay=0, plan_weight=None, leg_pce=None, leg_class=None,
+               class_free_steps=None, leg_access_steps=None, leg_egress_steps=None, passing=0,
+               kw=0, hole_steps=None, inflow_headway=None):
     """The reference kernel, on one thread. ``rust/mobslim-psim/src/lib.rs``
     implements the same rules on partitions in parallel, with identical results.
 
@@ -348,7 +377,18 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     n_trips = len(trip_k0)
     n_plan_links = len(route_links)
     n_veh = n_plans + n_trips
-    min_steps = [max(s, 1) for s in free_steps]
+    n_legs = len(leg_network)
+    leg_pce = [1.0] * n_legs if leg_pce is None else ints(leg_pce)
+    leg_class = [0] * n_legs if leg_class is None else ints(leg_class)
+    # each class's free-flow time per link, at least 1 s
+    class_min = [[max(s, 1) for s in free_steps]]
+    if class_free_steps is not None:
+        flat = ints(class_free_steps)
+        class_min += [[max(s, 1) for s in flat[c * n_links:(c + 1) * n_links]]
+                      for c in range(1, len(flat) // n_links)]
+    leg_access = [] if leg_access_steps is None else ints(leg_access_steps)
+    leg_egress = [] if leg_egress_steps is None else ints(leg_egress_steps)
+    has_walks = len(leg_access) > 0
     tr_rstart = [0] * n_trips  # trip d's first route position (network mode)
     if net_veh:
         tr_rstart = [n_plan_links + o for o in trip_link_offsets[:-1]]
@@ -378,20 +418,33 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     a_rpos = [0] * n_veh
     a_rend = [0] * n_veh
     a_link = [-1] * n_veh
-    # per vehicle: each person's (their vehicle's PCE times their weight,
-    # on the road and as passengers in a transit vehicle; default 1), then
-    # the trips' PCE
-    person = [1.0] * n_plans if person_pce is None else [float(x) for x in person_pce]
-    if plan_weight is not None:
-        person = [c * w for c, w in zip(person, ints(plan_weight))]
-    v_pce = person + trip_pce
+    # each person's weight (default 1): their places in a transit vehicle,
+    # and a multiple of their vehicle's PCE
+    weight = [1.0] * n_plans if plan_weight is None else [float(x) for x in ints(plan_weight)]
+    # per vehicle: the PCE on the road (a person's: the current leg's
+    # vehicle's times their weight), then the trips'; a person's free-flow
+    # times (the current leg's vehicle's), and when the vehicle departed
+    v_pce = weight + trip_pce
+    v_min = [class_min[0]] * n_plans
+    a_vdep = [0] * n_plans
     # links, exit side (owned by the to-node)
-    l_queue = [deque() for _ in range(n_links)]  # (vehicle, next link or -1, earliest exit)
+    link_dynamics = "passing" if passing else "fifo"
+    l_queue = [link_queue(link_dynamics, 2)  # (vehicle, next link or -1, earliest exit)
+               for _ in range(n_links)]
     l_nft = [0.0] * n_links  # next free flow slot (unrounded)
     # links, entry side (owned by the from-node)
     l_occ = [0.0] * n_links
     l_line = [deque() for _ in range(n_links)]  # persons waiting to depart onto the link
     l_blocked_on = [0] * n_links  # sources refused by this link, still waiting
+    # kinematic waves (entry side too): the holes on their way back (arrival,
+    # PCE), the PCE of those released (storage in use: l_occ - l_rel), and
+    # the inflow zero time (see _common.Inflow)
+    kw = bool(kw)
+    if kw:
+        hole_steps, inflow_headway = ints(hole_steps), ints(inflow_headway)
+    l_holes = [deque() for _ in range(n_links)] if kw else []
+    l_rel = [0.0] * n_links if kw else []
+    l_izero = [-math.inf] * n_links if kw else []
     # sources: incoming link s < n_links, or the departure line of link s - n_links
     s_blocked: list = [None] * (2 * n_links)  # refused since
     s_target = [-1] * (2 * n_links)  # the link that refused it
@@ -481,10 +534,29 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         t_dep[leg] = now
         if rec[EV_DEPARTURE]:
             record(EV_DEPARTURE, p, leg)
+        if has_walks and leg_access[leg] > 0:  # walks to the network first
+            m_person.append((now + leg_access[leg], _ACCESS_DONE, p))
+            return
+        if has_walks and leg_access[leg] == 0 and rec[EV_ACCESS]:  # on the spot
+            record(EV_ACCESS, p, leg)
+        start_leg(p, leg, node)
+
+    def access_done(p):
+        leg = a_leg[p]
+        if rec[EV_ACCESS]:
+            record(EV_ACCESS, p, leg)
+        start_leg(p, leg, None)
+
+    def start_leg(p, leg, node):
+        """The leg proper: drive, ride pt or teleport."""
+        a = a_act[p]
         if leg_network[leg]:
+            v_pce[p] = leg_pce[leg] * weight[p]
+            v_min[p] = class_min[leg_class[leg]]
+            a_vdep[p] = now
             r0, r1 = route_offsets[leg], route_offsets[leg + 1]
             if r0 == r1:
-                arrive(p, node)
+                leg_done(p, node)
                 return
             a_rpos[p], a_rend[p] = r0, r1
             link = route_links[r0]
@@ -505,10 +577,23 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         else:
             m_person.append((now + max(leg_teleport_steps[leg], 1), _TELEPORT_ARRIVE, p))
 
+    def leg_done(p, node):
+        """The vehicle's leg (or teleport) ends: arrive, or walk from the
+        network first (a walk of 0 s on the spot)."""
+        leg = a_leg[p]
+        if has_walks and leg_egress[leg] >= 0:
+            if rec[EV_EGRESS]:
+                record(EV_EGRESS, p, leg)
+            if leg_egress[leg] > 0:
+                a_link[p] = -1
+                m_person.append((now + leg_egress[leg], _EGRESS_DONE, p))
+                return
+        arrive(p, node)
+
     def teleport_arrive(p):
         if rec[EV_TELEPORT]:
             record(EV_TELEPORT, p, a_leg[p])
-        arrive(p, None)
+        leg_done(p, None)
 
     def arrive(p, node):
         leg = a_leg[p]
@@ -568,7 +653,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         if not rs_network[k]:  # vehicles on the timetable
             for d in trips:
                 if tr_load[d] < trip_capacity[d]:
-                    tr_load[d] += v_pce[p]
+                    tr_load[d] += weight[p]
                     board(d, p)
                     return
             waiting[k].append(p)
@@ -590,7 +675,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         r = a_ride[p]
         t_alight[r] = now
         tr_onboard[d].remove(p)
-        tr_load[d] -= v_pce[p]
+        tr_load[d] -= weight[p]
         if rec[EV_LEAVE_VEH]:
             record(EV_LEAVE_VEH, p, d)
         if r + 1 < a_ride_end[p]:
@@ -629,6 +714,27 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     def jd(after):
         """The junction delay before ``after``, the next link (-1: none)."""
         return junction_delay if after >= 0 else 0
+
+    def has_space(link):
+        """Kinematic waves: whether ``link`` has storage left, counting the
+        holes back at its from-node."""
+        holes = l_holes[link]
+        while holes and holes[0][0] <= now:
+            l_rel[link] += holes.popleft()[1]
+        return l_occ[link] - l_rel[link] < storage[link]
+
+    def kw_ready(link, upstream):
+        """Kinematic waves: the second from which ``link`` may take a vehicle
+        (from upstream: inflow capacity too), or None until a vehicle leaves
+        it (full, no holes on their way)."""
+        t = now
+        if not has_space(link):
+            if not l_holes[link]:
+                return None
+            t = l_holes[link][0][0]
+        if upstream and not Inflow.accepts(l_izero[link], now):
+            t = max(t, inflow_ready(l_izero[link]))
+        return t
 
     def has_stop_here(d):
         k = tr_next[d]
@@ -686,7 +792,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         q = waiting[k]
         while q and tr_load[d] < trip_capacity[d]:
             p = q.popleft()
-            tr_load[d] += v_pce[p]
+            tr_load[d] += weight[p]
             board(d, p)
         tr_token[d] += 1
         t = trip_stop_dep_step[trip_stop_offsets[d] + k - trip_k0[d]]
@@ -706,7 +812,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         q = waiting[tr_visit[d]]
         if not q:
             return False
-        return tr_load[d] - sum(v_pce[p] for p in tr_alight_q[d]) < trip_capacity[d]
+        return tr_load[d] - sum(weight[p] for p in tr_alight_q[d]) < trip_capacity[d]
 
     def open_doors(d, node):
         tr_state[d] = _OPENING
@@ -737,7 +843,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     def next_board(d, node):
         if boarders(d):
             p = waiting[tr_visit[d]].popleft()
-            tr_load[d] += v_pce[p]
+            tr_load[d] += weight[p]
             tr_board_busy[d] = True
             tr_boarding[d] = p
             task(now + trip_access_steps[d], 0, d, _BOARD_DONE, node)
@@ -830,7 +936,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
         if not line:
             return None
         v = line[0]
-        return int(t_dep[a_leg[v]]), v
+        return a_vdep[v], v
 
     def push(ready, s):
         # a source refused before ranks by how long it has waited since
@@ -883,13 +989,21 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
             if nxt >= 0:  # needs space on the next link
                 since = s_blocked[s]
                 forced = finite_stuck and since is not None and now >= ceil_step(since + stuck_time)
-                if not forced and not l_occ[nxt] < storage[nxt]:
+                if kw:
+                    ok = has_space(nxt) and (s >= n_links or Inflow.accepts(l_izero[nxt], now))
+                else:
+                    ok = l_occ[nxt] < storage[nxt]
+                if not forced and not ok:
                     if since is None:
                         s_blocked[s] = now
                         s_target[s] = nxt
                         l_blocked_on[nxt] += 1
                         if finite_stuck:
                             wake(max(ceil_step(now + stuck_time), now + 1), node)
+                    if kw:  # when the link may take it: a hole back, or inflow capacity
+                        t = kw_ready(nxt, s < n_links)
+                        if t is not None:
+                            wake(max(t, now + 1), node)
                     continue  # FIFO: nothing behind it moves this step
                 unblock(s)
             if s < n_links:  # leave link s
@@ -905,7 +1019,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
                 m_exit.append((s, pce))
                 if nxt < 0:
                     if v < n_plans:
-                        arrive(v, node)
+                        leg_done(v, node)
                     else:  # a trip leaves the network
                         a_link[v] = -1
                 else:
@@ -914,6 +1028,8 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
                 l_line[s - n_links].popleft()
             if nxt >= 0:  # enter link nxt
                 l_occ[nxt] += pce
+                if kw and s < n_links:  # from upstream: takes inflow capacity
+                    l_izero[nxt] = Inflow.take(l_izero[nxt], now, pce, inflow_headway[nxt])
                 rpos = a_rpos[v]
                 t_enter[rpos] = now
                 a_link[v] = nxt
@@ -921,7 +1037,7 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
                 if v < n_plans:
                     if rec[EV_LINK_ENTER]:
                         record(EV_LINK_ENTER, v, nxt)
-                    steps = min_steps[nxt]
+                    steps = v_min[v][nxt]
                 else:
                     if rec[EV_VEH_LINK_ENTER]:
                         record(EV_VEH_LINK_ENTER, v - n_plans, nxt)
@@ -942,10 +1058,18 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
     def deliver():
         for nxt, v, after, earliest in m_enter:
             q = l_queue[nxt]
-            q.append((v, after, earliest))
-            if len(q) == 1:
+            entry = (v, after, earliest)
+            q.append(entry)
+            if q[0] is entry:  # the new head (passing: perhaps overtaking)
                 wake(max(candidate(nxt)[0], now + 1), link_to[nxt])
         for link, pce in m_exit:
+            if kw:  # back at the from-node as a hole
+                if pce != 0.0:
+                    t = now + max(hole_steps[link], 1)
+                    l_holes[link].append((t, pce))
+                    if l_blocked_on[link]:
+                        wake(t, link_from[link])
+                continue
             l_occ[link] -= pce
             if l_blocked_on[link]:
                 wake(now + 1, link_from[link])
@@ -988,8 +1112,10 @@ def run_kernel(*, free_steps, headway, storage, act_offsets, act_end_time, act_d
                 start_activity(p, None)
             elif kind == _PAX_AT_STOP:
                 pax_at_stop(p)
-            elif kind == _PAX_ARRIVE:
+            elif kind == _PAX_ARRIVE or kind == _EGRESS_DONE:
                 arrive(p, None)
+            elif kind == _ACCESS_DONE:
+                access_done(p)
             else:
                 trip_start(p - n_plans)
         for node in sorted(wakes.pop(t, ())):

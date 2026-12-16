@@ -61,9 +61,11 @@ found two rules MobSlim had wrong. Both are now as MATSim scores them:
 On MATSim Hermes's iteration-0 events, MATSim's mean score is 111.73 and
 MobSlim's scorer gives 111.63. 145 of MATSim's 160 stuck agents agree within
 0.01. The rest of the difference comes from how MATSim's events are read,
-not from the scorer: MobSlim folds each trip's walks into its main leg, so
-walking is charged at the main mode's rates. That matters most for long
-walks, such as one Berlin agent's 8-hour walk from a ride drop-off.
+not from the scorer: when these numbers were measured, MobSlim folded each
+trip's walks into its main leg, so walking was charged at the main mode's
+rates. That matters most for long walks, such as one Berlin agent's 8-hour
+walk from a ride drop-off. MobSlim now scores a trip's walks at the walk
+mode's rates (see [What a day is worth](index.md#what-a-day-is-worth)).
 
 ## Whole runs
 

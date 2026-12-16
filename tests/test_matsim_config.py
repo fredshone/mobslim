@@ -107,10 +107,45 @@ def test_main_modes_and_vehicle_types(tmp_path):
     assert plain.simulated_modes == {"car"} and plain.mode_pce == {}  # MATSim's defaults
 
 
+def test_routing_network_modes():
+    """routing.networkModes: the only link modes routed on the network
+    (MATSim's default: car)."""
+    plain = Controller.from_matsim_config(EQUIL, strict=True).scenario
+    assert plain.network_routed_modes == {"car"}
+    assert plain.modes.routed_network_modes == {"car"}
+    cfg = MatsimConfig.load(EQUIL)
+    cfg.set("routing", "networkModes", "car, ride")
+    sc = Controller.from_matsim_config(cfg, strict=True).scenario
+    assert sc.network_routed_modes == {"car", "ride"}
+    assert sc.modes.routed_network_modes == {"car"}  # equil's links allow car only
+    cfg.set("routing", "networkModes", "ride")
+    sc = Controller.from_matsim_config(cfg).scenario
+    assert sc.modes.routed_network_modes == frozenset()
+
+
+def test_travel_time_sources():
+    """travelTimeCalculator.separateModes/analyzedModes: one table per
+    analyzed network mode, other network modes at free flow; one shared
+    table where that is the same."""
+    from mobslim.config.matsim import travel_time_sources
+
+    cfg = MatsimConfig.load(EQUIL)  # car only: shared, as before
+    assert travel_time_sources(cfg) == (None, [])
+    cfg.set("routing", "networkModes", "car,truck,ride,freight")
+    cfg.set("travelTimeCalculator", "analyzedModes", "car,truck")
+    assert travel_time_sources(cfg) == ({"car": "car", "truck": "truck"}, [])
+    cfg.set("travelTimeCalculator", "separateModes", "false")
+    assert travel_time_sources(cfg) == (None, [])
+    cfg.set("travelTimeCalculator", "filterModes", "true")
+    assert travel_time_sources(cfg)[1] == ["travelTimeCalculator.filterModes=true"]
+    cfg = MatsimConfig.load(EQUIL)
+    cfg.set("qsim", "mainMode", "car,truck")  # trucks drive but are not car's
+    assert travel_time_sources(cfg) == ({"car": "car"}, [])
+
+
 def test_modes_maximum_speeds(tmp_path):
-    """A mode's vehicle type maximumVelocity: its legs are routed no faster
-    (Scenario.mode_max_speeds); for a simulated mode the mobsim does not cap
-    it, which is reported."""
+    """A mode's vehicle type maximumVelocity: its legs are routed and driven
+    no faster (Scenario.mode_max_speeds)."""
     from mobslim.config.matsim import mode_max_speeds
 
     vehicles = tmp_path / "vehicleTypes.xml"
@@ -124,8 +159,7 @@ def test_modes_maximum_speeds(tmp_path):
     cfg.set("vehicles", "vehiclesFile", str(vehicles))
     speeds, unsupported = mode_max_speeds(cfg)
     assert speeds == {"car": 20.0, "bike": 2.98}
-    assert unsupported == ["vehicleTypes: maximum velocity of mode car's vehicle type in the mobsim"
-                           " (routed at it, not simulated on links)"]
+    assert unsupported == []
     sc = Controller.from_matsim_config(cfg).scenario
     assert sc.mode_max_speeds == {"car": 20.0}  # equil's links are car only
     assert Controller.from_matsim_config(EQUIL, strict=True).scenario.mode_max_speeds == {}
@@ -133,14 +167,14 @@ def test_modes_maximum_speeds(tmp_path):
 
 def test_persons_own_vehicle_types(tmp_path):
     """A ``vehicleTypes`` person attribute (Open Berlin's commercial traffic):
-    the person drives that type, of its PCE, in the mobsim too; its maximum
-    velocity is reported as not simulated."""
+    the person drives that type, of its PCE and no faster than its maximum
+    velocity, in the mobsim too."""
     import dataclasses
 
     import numpy as np
 
-    from mobslim.config.matsim import person_vehicle_pce
-    from mobslim.mobsim._common import person_pce
+    from mobslim.config.matsim import person_vehicles
+    from mobslim.mobsim._common import leg_vehicles
 
     vehicles = tmp_path / "vehicleTypes.xml"
     vehicles.write_text(
@@ -156,13 +190,45 @@ def test_persons_own_vehicle_types(tmp_path):
     ids = list(sc.population.ids)
     pop = sc.population.with_attributes({ids[1]: {"vehicleTypes": '{"car":"van"}'},
                                          ids[2]: {"vehicleTypes": '{"car":"bus"}'}})
-    own, unsupported = person_vehicle_pce(cfg, pop)
+    own, speeds, unsupported = person_vehicles(cfg, pop)
     assert own["car"][1] == 2.0 and np.isnan(own["car"][[0, 2]]).all()
-    assert unsupported == ["vehicleTypes: unknown vehicle type bus",
-                           "vehicleTypes: maximum velocity of vehicle type van (not simulated on links)"]
-    sim = dataclasses.replace(sc.with_population(pop), person_pce=own)
-    pce = person_pce(sim, pop.selected_batch())
-    assert pce[1] == 2.0 and pce[0] == 1.0 and pce[2] == 1.0
+    assert speeds["car"][1] == 22.22 and np.isnan(speeds["car"][[0, 2]]).all()
+    assert unsupported == ["vehicleTypes: unknown vehicle type bus"]
+    sim = dataclasses.replace(sc.with_population(pop), person_pce=own, person_vehicle_speeds=speeds)
+    plans = pop.selected_batch()
+    vehicles = leg_vehicles(sim, plans)
+    plan = plans.plan_of_leg()
+    car = plans.leg_mode == plans.modes.index("car")
+    assert (vehicles.pce[car & (plan == 1)] == 2.0).all()
+    assert (vehicles.pce[car & (plan != 1)] == 1.0).all()
+    van = vehicles.class_speeds[vehicles.speed_class[car & (plan == 1)]]
+    assert (van == 22.22).all() and (vehicles.speed_class[plan != 1] == 0).all()
+
+
+def test_link_dynamics_and_access_egress_walks():
+    """qsim.linkDynamics=PassingQ -> the mobsims' link_dynamics="passing"
+    (SeepageQ is unsupported); routing.accessEgressType=
+    accessEgressModeToLink -> Scenario.access_egress_mode, the walk
+    teleported mode."""
+    from mobslim.config.matsim import access_egress_mode, mobsim_params
+
+    cfg = MatsimConfig.load(EQUIL)
+    assert "link_dynamics" not in mobsim_params(cfg)[0]
+    cfg.set("qsim", "linkDynamics", "PassingQ")
+    kwargs, unsupported = mobsim_params(cfg)
+    assert kwargs["link_dynamics"] == "passing" and unsupported == []
+    cfg.set("qsim", "linkDynamics", "SeepageQ")
+    assert "qsim.linkDynamics=SeepageQ" in mobsim_params(cfg)[1]
+
+    walk = {"walk": object()}
+    assert access_egress_mode(MatsimConfig.load(EQUIL), walk) == (None, [])
+    cfg = MatsimConfig.load(EQUIL).set("routing", "accessEgressType", "accessEgressModeToLink")
+    assert access_egress_mode(cfg, walk) == ("walk", [])
+    assert access_egress_mode(cfg, {**walk, "non_network_walk": object()})[0] == "non_network_walk"
+    cfg.set("routing", "accessEgressType", "walkConstantTimeToLink")
+    assert access_egress_mode(cfg, walk) == (None, ["routing.accessEgressType=walkConstantTimeToLink"])
+    old = MatsimConfig.load(EQUIL).set("routing", "insertingAccessEgressWalk", "true")
+    assert access_egress_mode(old, walk)[0] == "walk"
 
 
 def test_unsupported_warns_or_raises(caplog):

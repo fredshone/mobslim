@@ -18,6 +18,7 @@ import pytest
 from mobslim import CharyparNagelScorer, Plan, Population, Route, Scenario
 from mobslim.events import EventsManager
 from mobslim.experience import ExperiencedPlanCollector
+from mobslim.mobsim._common import access_egress
 from mobslim.planbatch import PlanBatch
 from mobslim.routing import TravelTimeCollector, TravelTimeTable
 from mobslim.scoring import ActivityParams, ModeParams, ScoringParams
@@ -43,7 +44,9 @@ def run_all_ways(scenario: Scenario, **config):
     events, travel-time table from events)``."""
     plans = PlanBatch.from_plans(scenario.population.selected_plans())
     events = EventsManager()
-    from_events = events.add_handler(TrajectoryCollector(scenario.network, plans))
+    walks = access_egress(scenario, plans)
+    from_events = events.add_handler(TrajectoryCollector(scenario.network, plans,
+                                                         access_egress=walks))
     experienced = events.add_handler(ExperiencedPlanCollector(scenario.network, scenario.population))
     tt = events.add_handler(TravelTimeCollector(scenario.network))
     events.reset(0)
@@ -67,6 +70,23 @@ def mixed_scenario() -> Scenario:
     return routed(Scenario(net, Population.from_plans(plans)))
 
 
+def walks_scenario() -> Scenario:
+    """mixed_scenario with activities off their nodes, walking to and from
+    the network (a bike leg, routed but not simulated, too)."""
+    net = chain_network([500, 500, 500], capacity=360)
+    off = {0: (0.0, 40.0), 1: (500.0, -25.0), 2: (1000.0, 70.0), 3: (1500.0, 10.0)}
+    plans = {
+        "car-walk": Plan.builder().act("home", 0, end_time=100, xy=off[0]).leg("car")
+        .act("work", 3, duration=600, xy=off[3]).leg("walk").act("home", 2, xy=off[2]).build(),
+        "same-node": Plan.builder().act("home", 1, end_time=50, xy=off[1]).leg("car")
+        .act("shop", 1, duration=60, xy=(530.0, 0.0)).leg("car").act("home", 3, xy=off[3]).build(),
+        "stay": Plan.builder().act("home", 2, xy=off[2]).build(),
+    }
+    plans |= {f"c{i}": Plan.builder().act("home", 0, end_time=100 + i, xy=off[0]).leg("car")
+              .act("work", 3, xy=off[3]).build() for i in range(5)}
+    return routed(Scenario(net, Population.from_plans(plans), access_egress_mode="walk"))
+
+
 def stuck_scenarios():
     yield "gridlock", _gridlock_scenario(), {"stuck_time": math.inf}
     # end_time cuts persons mid-activity (400 s: at work) and mid-teleport
@@ -80,6 +100,11 @@ def stuck_scenarios():
 def all_scenarios(equil):
     yield "equil", routed(equil), {}
     yield "mixed", mixed_scenario(), {}
+    yield "walks", walks_scenario(), {}
+    # cut off mid access walk (person c4 leaves at 104 s, walks 62 s),
+    # mid route, and mid egress walk
+    yield "walks_end_access", walks_scenario(), {"end_time": 150}
+    yield "walks_end_egress", walks_scenario(), {"end_time": 340}
     yield from stuck_scenarios()
 
 

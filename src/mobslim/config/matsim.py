@@ -123,8 +123,9 @@ class MatsimConfig:
 # qsim params whose MATSim default mobslim matches; any other value is unsupported.
 _QSIM_DEFAULTS = {
     "removeStuckVehicles": "false",
-    "trafficDynamics": "queue",
-    "linkDynamics": "FIFO",
+    "trafficDynamics": None,  # translated: queue, kinematicWaves (traffic_dynamics)
+    "inflowCapacitySetting": "INFLOW_FROM_FDIAG",  # kinematic waves' inflow capacity
+    "linkDynamics": None,  # translated: FIFO, PassingQ (link_dynamics)
     "timeStepSize": "00:00:01",
     "flowCapacityFactor": None,  # translated
     "storageCapacityFactor": None,  # translated
@@ -167,6 +168,16 @@ def _qsim_params(cfg: MatsimConfig) -> tuple[dict, list[str]]:
     start = cfg.get("qsim", "startTime")
     if start and parse_time(start) > 0:
         unsupported.append(f"qsim.startTime={start}")
+    dynamics = cfg.get("qsim", "linkDynamics", "FIFO")
+    if dynamics == "PassingQ":
+        kwargs["link_dynamics"] = "passing"
+    elif dynamics != "FIFO":
+        unsupported.append(f"qsim.linkDynamics={dynamics}")
+    traffic = cfg.get("qsim", "trafficDynamics", "queue")
+    if traffic == "kinematicWaves":
+        kwargs["traffic_dynamics"] = "kinematic_waves"
+    elif traffic != "queue":  # withHoles
+        unsupported.append(f"qsim.trafficDynamics={traffic}")
     qsim = cfg._module("qsim")
     for p in qsim.findall("param") if qsim is not None else ():
         name, value = p.get("name"), p.get("value")
@@ -501,7 +512,9 @@ def strategy_manager(cfg: MatsimConfig):
 
 def subtour_mode_choice(cfg: MatsimConfig) -> dict:
     """``subtourModeChoice`` module -> ``SubtourModeChoice`` keyword
-    arguments (MATSim's defaults where the config is silent)."""
+    arguments (MATSim's defaults where the config is silent, including
+    ``behavior=fromSpecifiedModesToSpecifiedModes``; ``coordDistance`` is
+    ignored: locations are coordinates, else links)."""
     def strlist(v):
         return [m.strip() for m in v.split(",") if m.strip()]
 
@@ -512,6 +525,7 @@ def subtour_mode_choice(cfg: MatsimConfig) -> dict:
                                           "false") == "true",
         proba_single_trip=float(cfg.get("subtourModeChoice", "probaForRandomSingleTripMode",
                                         "0") or 0),
+        behavior=cfg.get("subtourModeChoice", "behavior") or "fromSpecifiedModesToSpecifiedModes",
     )
 
 
@@ -573,9 +587,9 @@ def mode_max_speeds(cfg: MatsimConfig) -> tuple[dict, list[str]]:
     """``(mode -> maximum speed [m/s], unsupported)``: the ``maximumVelocity``
     of each mode's vehicle type (``qsim.vehiclesSource=modeVehicleTypesFromVehiclesData``,
     as :func:`mode_pce`). Legs are routed no faster (MATSim's router and QSim
-    take ``min(link free speed, maximum velocity)``), so a network mode that
-    is not simulated (Open Berlin's bike) travels at it; the mobsims do not
-    cap simulated modes (reported as unsupported)."""
+    take ``min(link free speed, maximum velocity)``), and the mobsims drive
+    them no faster; a network mode that is not simulated (Open Berlin's
+    bike) is teleported at the routed time. Nothing is unsupported."""
     path = cfg.get("vehicles", "vehiclesFile")
     if (cfg.get("qsim", "vehiclesSource", "defaultVehicle") != "modeVehicleTypesFromVehiclesData"
             or path in (None, "", "null")):
@@ -584,28 +598,29 @@ def mode_max_speeds(cfg: MatsimConfig) -> tuple[dict, list[str]]:
 
     types = read_vehicle_types_xml(cfg.input_path("vehicles", "vehiclesFile"))
     speeds = {m: float(t["max_speed"]) for m, t in types.items() if t.get("max_speed") is not None}
-    simulated = simulated_modes(cfg)
-    return speeds, [f"vehicleTypes: maximum velocity of mode {m}'s vehicle type in the mobsim"
-                    f" (routed at it, not simulated on links)" for m in sorted(speeds) if m in simulated]
+    return speeds, []
 
 
-def person_vehicle_pce(cfg: MatsimConfig, population) -> tuple[dict, list[str]]:
-    """``(mode -> PCE per person index (NaN: the mode's), unsupported)``: the
-    vehicle types persons name for themselves in a ``vehicleTypes`` attribute
-    (``{"truck": "light8t"}``), which MATSim's ``modeVehicleTypesFromVehiclesData``
-    gives them instead of the mode's type. Their maximum velocities are not
-    simulated (reported as unsupported)."""
+def person_vehicles(cfg: MatsimConfig, population) -> tuple[dict, dict, list[str]]:
+    """``(mode -> PCE per person index, mode -> maximum speed [m/s] per
+    person index, unsupported)`` (NaN: the mode's): the vehicle types persons
+    name for themselves in a ``vehicleTypes`` attribute (``{"truck":
+    "light8t"}``), which MATSim's ``modeVehicleTypesFromVehiclesData`` gives
+    them instead of the mode's type. The mobsims drive them at their PCE and
+    no faster than their maximum velocity (``Scenario.person_pce``,
+    ``Scenario.person_vehicle_speeds``); routing takes the mode's speed."""
     import json
 
     if (cfg.get("qsim", "vehiclesSource", "defaultVehicle") != "modeVehicleTypesFromVehiclesData"
             or "vehicleTypes" not in population.attributes):
-        return {}, []
+        return {}, {}, []
     from mobslim.formats.matsim_transit import read_vehicle_types_xml
 
     types = read_vehicle_types_xml(cfg.input_path("vehicles", "vehiclesFile"))
     simulated = simulated_modes(cfg)
     out: dict[str, np.ndarray] = {}
-    unknown, fast = set(), set()
+    speeds: dict[str, np.ndarray] = {}
+    unknown = set()
     for i, value in enumerate(population.attributes.column("vehicleTypes").tolist()):
         if value is None:
             continue
@@ -616,12 +631,36 @@ def person_vehicle_pce(cfg: MatsimConfig, population) -> tuple[dict, list[str]]:
                 unknown.add(type_id)
                 continue
             out.setdefault(mode, np.full(len(population), np.nan))[i] = types[type_id].get("pce", 1.0)
-            if types[type_id].get("max_speed") is not None:
-                fast.add(type_id)
+            if (v := types[type_id].get("max_speed")) is not None:
+                speeds.setdefault(mode, np.full(len(population), np.nan))[i] = float(v)
     unsupported = [f"vehicleTypes: unknown vehicle type {t}" for t in sorted(unknown)]
-    unsupported += [f"vehicleTypes: maximum velocity of vehicle type {t} (not simulated on links)"
-                    for t in sorted(fast)]
-    return out, unsupported
+    return out, speeds, unsupported
+
+
+# routing.accessEgressType values: walks to and from the network or not
+_ACCESS_EGRESS = {"none": False, "accessEgressModeToLink": True}
+
+
+def access_egress_mode(cfg: MatsimConfig, modes: dict) -> tuple[Optional[str], list[str]]:
+    """``routing.accessEgressType`` -> (``Scenario.access_egress_mode``,
+    unsupported): ``accessEgressModeToLink`` (or the older
+    ``insertingAccessEgressWalk=true``) walks from each activity to its leg's
+    link and back, as the ``non_network_walk`` teleported mode if the config
+    has one, else ``walk`` (MATSim's router's choice); ``none`` (MATSim's
+    default) does not."""
+    kind = cfg.get("routing", "accessEgressType") or cfg.get("planscalcroute", "accessEgressType")
+    if kind is None:
+        old = (cfg.get("routing", "insertingAccessEgressWalk")
+               or cfg.get("planscalcroute", "insertingAccessEgressWalk"))
+        kind = "accessEgressModeToLink" if old == "true" else "none"
+    if kind not in _ACCESS_EGRESS:
+        return None, [f"routing.accessEgressType={kind}"]
+    if not _ACCESS_EGRESS[kind]:
+        return None, []
+    for mode in ("non_network_walk", "walk"):
+        if mode in modes:
+            return mode, []
+    return None, [f"routing.accessEgressType={kind}: no walk teleported mode"]
 
 
 def transit_walk(cfg: MatsimConfig):
@@ -640,6 +679,39 @@ def simulated_modes(cfg: MatsimConfig) -> frozenset:
     routes (see :class:`~mobslim.modes.Modes`)."""
     return frozenset(m.strip() for m in (cfg.get("qsim", "mainMode") or "car").split(",")
                      if m.strip())
+
+
+def _modes_param(cfg: MatsimConfig, module: str, param: str, default: str) -> frozenset:
+    return frozenset(m.strip() for m in (cfg.get(module, param) or default).split(",")
+                     if m.strip())
+
+
+def network_modes(cfg: MatsimConfig) -> frozenset:
+    """``routing.networkModes`` (default ``car``)."""
+    return _modes_param(cfg, "routing", "networkModes", "car")
+
+
+def travel_time_sources(cfg: MatsimConfig):
+    """``travelTimeCalculator`` -> (``Scenario.travel_time_sources``,
+    unsupported). ``separateModes`` (the default): each of
+    ``routing.networkModes`` in ``analyzedModes`` (default ``car``) learns
+    from its own vehicles, and the other network modes route at free flow
+    (MATSim binds them to ``FreeSpeedTravelTime``; runs that bind them to
+    another mode's times add that, e.g. ``{"ride": "car"}``). ``None`` (one
+    table from all vehicles, mobslim's faster default) where that is the
+    same: ``separateModes=false``, or a single analyzed mode that is the
+    only network mode and the only simulated one."""
+    unsupported = []
+    if cfg.get("travelTimeCalculator", "filterModes") == "true":
+        unsupported.append("travelTimeCalculator.filterModes=true")
+    if cfg.get("travelTimeCalculator", "separateModes", "true") == "false":
+        return None, unsupported
+    analyzed = _modes_param(cfg, "travelTimeCalculator", "analyzedModes", "car")
+    routed = network_modes(cfg)
+    sources = {m: m for m in sorted(routed & analyzed)}
+    if set(sources) == routed and len(sources) == 1 and simulated_modes(cfg) <= routed:
+        return None, unsupported
+    return sources, unsupported
 
 
 def read_facilities(cfg: MatsimConfig, network):
@@ -664,9 +736,10 @@ def read_scenario(cfg: MatsimConfig):
     the network leg between a trip's access and egress walks, as MATSim keeps
     them; other legs are routed by the controller before the first
     iteration. Activities that name only a facility are placed at it
-    (``facilities.facilitiesSource=fromFile``). Only ``qsim.mainMode``'s
-    network modes are simulated on the network, the others teleported along
-    their routes. Transit vehicles run on the network, as in MATSim's QSim.
+    (``facilities.facilitiesSource=fromFile``). Only ``routing.networkModes``
+    (default car) are routed on the network; other modes are teleported,
+    even if links allow them. Only ``qsim.mainMode``'s network modes are
+    simulated on the network, the others teleported along their routes. Transit vehicles run on the network, as in MATSim's QSim.
     """
     from mobslim.formats.matsim_network import read_network_xml
     from mobslim.formats.matsim_plans import read_population_xml
@@ -703,14 +776,21 @@ def read_scenario(cfg: MatsimConfig):
                                              walk=transit_walk(cfg)))
     pce, unsupported_pce = mode_pce(cfg)
     unsupported += unsupported_pce
-    person_pce, unsupported_pce = person_vehicle_pce(cfg, population)
-    unsupported += unsupported_pce
+    person_pce, person_speeds, unsupported_own = person_vehicles(cfg, population)
+    unsupported += unsupported_own
     max_speeds, unsupported_speeds = mode_max_speeds(cfg)
     unsupported += unsupported_speeds
     max_speeds = {m: v for m, v in max_speeds.items() if m in network.modes}
+    walk_mode, unsupported_walks = access_egress_mode(cfg, modes)
+    unsupported += unsupported_walks
+    sources, unsupported_tt = travel_time_sources(cfg)
+    unsupported += unsupported_tt
+    # MATSim routes only routing.networkModes (default car) on the network
     return Scenario(network, population, teleported_modes=modes, transit=transit,
+                    network_routed_modes=network_modes(cfg), travel_time_sources=sources,
                     simulated_modes=simulated_modes(cfg), mode_pce=pce,
-                    person_pce=person_pce, mode_max_speeds=max_speeds), unsupported
+                    person_pce=person_pce, person_vehicle_speeds=person_speeds,
+                    mode_max_speeds=max_speeds, access_egress_mode=walk_mode), unsupported
 
 
 def deterministic_modes(cfg: "MatsimConfig") -> tuple:
@@ -725,7 +805,10 @@ def deterministic_modes(cfg: "MatsimConfig") -> tuple:
 
 def controller_params(cfg: MatsimConfig):
     """``controller``, ``global``, ``scoring.learningRate`` and
-    ``travelTimeCalculator`` -> (``ControllerParams``, unsupported).
+    ``fractionOfIterationsToStartScoreMSA``, and ``travelTimeCalculator`` ->
+    (``ControllerParams``, unsupported). Score averaging starts where
+    MATSim's ``NewScoreAssignerImpl`` starts it: iteration
+    ``int((last - first) * fraction + first)``, here counted from 0.
 
     ``outputDirectory`` is relative to the working directory, as in MATSim.
     """
@@ -744,6 +827,10 @@ def controller_params(cfg: MatsimConfig):
         output_dir=cfg.get("controller", "outputDirectory"),
         write_events_interval=int(cfg.get("controller", "writeEventsInterval", "10")),
     )
+    fraction = (cfg.get("scoring", "fractionOfIterationsToStartScoreMSA")
+                or cfg.get("planCalcScore", "fractionOfIterationsToStartScoreMSA"))
+    if fraction not in (None, "", "null"):
+        kwargs["score_msa_start"] = int((last - first) * float(fraction) + first) - first
     if (v := cfg.get("travelTimeCalculator", "traveltimeBinSize")) is not None:
         kwargs["travel_time_bin_size"] = float(parse_time(v)) if ":" in v else float(v)
     # MATSim's bins are uniform
@@ -805,5 +892,5 @@ def controller_kwargs(cfg: MatsimConfig) -> tuple[dict, list[str]]:
     scorer = CharyparNagelScorer(params, subpopulations=by_subpop)
     kwargs = dict(scenario=scenario, mobsim=sim, scorer=scorer,
                   strategies=manager, params=loop,
-                  router_factory=network_router_factory(cfg, params, scenario.network.modes))
+                  router_factory=network_router_factory(cfg, params, scenario.modes.routed_network_modes))
     return kwargs, u_scenario + u_mobsim + u_scoring + u_replanning + u_controller

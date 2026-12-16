@@ -39,9 +39,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence, Union
 
+import numpy as np
+
 from mobslim.activity_links import ActivityLinkParams
 from mobslim.attributes import PersonAttributes
-from mobslim.events import EventsManager
+from mobslim.events import EventsManager, PersonMoney
 from mobslim.listeners import (
     ControllerListener,
     EventsXMLListener,
@@ -76,7 +78,12 @@ from mobslim.routing.traveltime import (
     TravelTimeTable,
 )
 from mobslim.scenario import Scenario
-from mobslim.scoring import CharyparNagelScorer, Scorer, apply_scores, score_all
+from mobslim.scoring import (
+    CharyparNagelScorer,
+    ScoreAveraging,
+    Scorer,
+    score_all,
+)
 
 logger = logging.getLogger("mobslim")
 
@@ -88,6 +95,10 @@ class ControllerParams:
     iterations: int = 10  # number of mobsim runs
     seed: int = 4711  # MATSim's default random seed
     learning_rate: float = 1.0  # score averaging: new = (1-lr) * old + lr * observed
+    # from this iteration, each plan's score is the mean of its executions
+    # since (MATSim's fractionOfIterationsToStartScoreMSA; see ScoreAveraging);
+    # None: never
+    score_msa_start: Optional[int] = None
     travel_time_bin_size: float = 900.0  # seconds per learned travel-time bin (in the peak)
     travel_time_horizon: float = DEFAULT_HORIZON  # seconds covered by the travel-time table
     # bins outside travel_time_peak (a multiple of travel_time_bin_size; equal
@@ -126,6 +137,8 @@ class ControllerParams:
         self.travel_time_bins()  # checks the bins
         if not 0 < self.learning_rate <= 1:
             raise ValueError("learning_rate must be in (0, 1].")
+        if self.score_msa_start is not None and self.score_msa_start < 0:
+            raise ValueError("score_msa_start must be >= 0.")
 
 
 @dataclass
@@ -300,6 +313,22 @@ class Controller:
         for listener in self.listeners:
             getattr(listener, hook)(arg)
 
+    def learned_travel_time(self, trajectories, scenario: Scenario, groups=None):
+        """The travel times the next replanning routes at: one table from all
+        vehicles, or (``scenario.travel_time_sources``) a
+        :class:`~mobslim.routing.ModeTravelTimes`, each source mode's table
+        from its own vehicles."""
+        c = self.params
+        if groups is None:
+            return trajectories.travel_time_table(scenario.network, c.travel_time_bins(),
+                                                  c.travel_time_horizon)
+        from mobslim.routing.traveltime import ModeTravelTimes
+
+        tables = {source: trajectories.travel_time_table(
+            scenario.network, c.travel_time_bins(), c.travel_time_horizon, modes=legs)
+            for source, legs in groups.items()}
+        return ModeTravelTimes(tables, scenario.modes.travel_time_sources)
+
     def free_speed_travel_time(self) -> TravelTimeTable:
         c = self.params
         return TravelTimeTable.free_speed(self.scenario.network, c.travel_time_bins(),
@@ -317,6 +346,15 @@ class Controller:
             scenario = replace(scenario, initial_end_times=InitialEndTimes.of(scenario.population))
         return scenario
 
+    def _money_events(self, events: EventsManager, trajectories, scenario) -> None:
+        """The scorer's money events (pt fares), only if a handler wants them:
+        computed from the trajectories, after the mobsim's own events."""
+        make = getattr(self.scorer, "money_events", None)
+        if make is None or not events.handlers_for(PersonMoney):
+            return
+        end = getattr(getattr(self.mobsim, "params", None), "end_time", None)
+        events.process_many(make(trajectories, scenario.population.attributes, end))
+
     def run(self) -> RunResult:
         """Run every iteration and return the final scenario, the last
         learned travel times and the per-iteration metrics."""
@@ -324,6 +362,7 @@ class Controller:
         scenario = self.prepare(self.scenario)
         transit_weights = self.person_transit_weights(scenario)  # attributes never change
         travel_time = self.free_speed_travel_time()
+        averaging = ScoreAveraging(cfg.learning_rate, cfg.score_msa_start)
         self.metrics = []
         self._notify("on_startup", self)
         try:
@@ -342,14 +381,19 @@ class Controller:
                 events = state.events = EventsManager()
                 self._notify("on_before_mobsim", state)
                 events.reset(it)
+                groups = scenario.modes.travel_time_groups()
                 trajectories = state.trajectories = run_mobsim(
                     self.mobsim, scenario, events,
                     (cfg.travel_time_bins(), cfg.travel_time_horizon),
-                    link_times=cfg.records_link_times(it))
+                    # times per mode are summed from the link entry times
+                    link_times=groups is not None or cfg.records_link_times(it))
+                self._money_events(events, trajectories, scenario)
                 events.finish()
                 self._notify("on_after_mobsim", state)
 
                 scores = score_all(self.scorer, trajectories, scenario.population.attributes)
+                # plans run for the first time (innovations): unscored until now
+                new_plans = np.isnan(scenario.population.selected_scores()) if it > 0 else None
                 # raw scores, before they enter plan memory (state.scenario
                 # still holds the scores from before this iteration)
                 for listener in self.listeners:
@@ -357,14 +401,13 @@ class Controller:
                     if hook is not None:
                         hook(state, scores)
                 scenario = state.scenario = scenario.with_population(
-                    apply_scores(scenario.population, scores, cfg.learning_rate)
-                )
+                    averaging.apply(scenario.population, scores, it))
                 self._notify("on_scoring", state)
 
-                travel_time = state.travel_time = trajectories.travel_time_table(
-                    scenario.network, cfg.travel_time_bins(), cfg.travel_time_horizon
-                )
-                state.metrics = iteration_metrics(it, scenario.population, trajectories)
+                travel_time = state.travel_time = self.learned_travel_time(
+                    trajectories, scenario, groups)
+                state.metrics = iteration_metrics(it, scenario.population, trajectories, new_plans,
+                                                  experienced=scores)
                 self.metrics.append(state.metrics)
                 self._notify("on_iteration_end", state)
                 del trajectories  # free before the next iteration (listeners keep ``state``)

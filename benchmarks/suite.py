@@ -722,7 +722,7 @@ def _run_info(result):
         "iterations": len(result.metrics),
         "score_executed": round(last["score_executed"], 6),
         "score_best": round(last["score_best"], 6),
-        "stuck": last["stuck"],
+        "unfinished": last["unfinished"],
     }
 
 

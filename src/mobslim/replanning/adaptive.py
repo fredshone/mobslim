@@ -74,9 +74,35 @@ falling (early on, the network settling from the initial plans lifts every
 re-run's score, so gain and noise can't be compared; the stop rule's own
 condition, applied to the share).
 
-**Select-only** follows, with each person's selection strategies, until
-the noise is back to its value when innovation stopped (``stop_test="z"``:
-no longer significantly above it, by ``z`` of its standard errors); then the run ends (``state.stop``).
+**Select-only** follows, with each person's selection strategies, and the
+run ends (``state.stop``) at the first of (``select_end="settled"``, the
+default):
+
+* **the churn cap**: ``select_window`` plan changes per person (the churn
+  rate summed since innovation stopped; 1 by default, the innovation
+  stop's own window);
+* **settled**: over the last ``settle_window`` plan changes per person
+  (0.5 by default), both the executed score has peaked (its mean over the
+  window's second half is no higher than over its first, give or take its
+  standard error, the iteration-to-iteration spread of the score) and the
+  noise is stable (its mean over the second half no lower than over the
+  first, likewise). Either alone ends too early: the noise alone stopped
+  Open Berlin 1% 31-43 iterations after innovation stopped, 0.2-0.3 below
+  the score select-only goes on to reach;
+* **the iteration cap**: ``max_iterations`` (by default the controller's
+  ``iterations``), of which the last ``select_share`` (10%) are kept for
+  select-only: innovation stops by then at the latest.
+
+The settle window starts where innovation stopped (the score and the
+noise both jump there). Which condition ended the run is
+``stop_reason``: ``"churn"``, ``"settled"`` or ``"cap"``.
+
+``select_end="floor"`` (the first runs' rule): select-only ends instead
+once the noise is back to its value when innovation stopped
+(``stop_test="z"``: no longer significantly above it, by ``z`` of its
+standard errors), or at the cap (``stop_reason="floor"`` or ``"cap"``).
+Under congestion the noise rises when innovation stops and may never come
+back.
 
 Plans are known by their stored score (plan ids change when the store is
 compacted), read after the controller has written it; two plans of one
@@ -97,6 +123,8 @@ from mobslim.replanning.strategy import StrategyManager
 
 SHARE_RULES = ("ratio", "excess", "fixed")
 STOP_TESTS = ("mean", "z")
+SELECT_ENDS = ("settled", "floor")
+CLOCK_EPS = 1e-9  # a churn clock that sums to a window by steps (0.05 x 10) reaches it
 MEMORIES = ("churn", "rerun")
 
 
@@ -108,7 +136,9 @@ class InnovationShare(ControllerListener):
     weights between the two groups and its ``disable_innovation_at`` are
     ignored. Subclasses set the share (:meth:`share_at`). ``select_only``:
     a mask of persons who never innovate (say, freight that keeps its
-    plans), set before the run."""
+    plans), set before the run. ``innovate_only``: ``(mask, names)``, persons
+    who innovate only with the innovative strategies named (say, freight
+    that only reroutes, as Open Berlin's), set before the run."""
 
     def __init__(self, base: StrategyManager):
         strategies = list(base.strategies)
@@ -127,6 +157,7 @@ class InnovationShare(ControllerListener):
         self.kind_share: Optional[np.ndarray] = None  # per innovative strategy, summing to share
         self.phase = "innovate"
         self.select_only: Optional[np.ndarray] = None
+        self.innovate_only: Optional[tuple] = None  # (mask, strategy names)
 
     def share_at(self, iteration: int) -> float:
         """The share innovating at ``iteration``."""
@@ -142,6 +173,17 @@ class InnovationShare(ControllerListener):
         codes = np.empty(n, dtype=np.int64)
         codes[~innovate] = _pick(self.select, self.select_weights, v[~innovate])
         codes[innovate] = _pick(self.innov, self.pick_weights(), v[innovate])
+        if self.innovate_only is not None:
+            mask, names = self.innovate_only
+            limited = innovate & mask
+            if limited.any():
+                allowed = [i for i, k in enumerate(self.innov) if self.names[k] in names]
+                if not allowed:
+                    raise ValueError(f"innovate_only: no innovative strategy named {names}")
+                w = self.pick_weights()[allowed]
+                if w.sum() <= 0:  # a kind share of 0: as the base weights
+                    w = self.innov_weights[allowed]
+                codes[limited] = _pick([self.innov[i] for i in allowed], w, v[limited])
         return codes
 
     def pick_weights(self) -> np.ndarray:
@@ -161,8 +203,11 @@ class AdaptiveShareParams:
     hold_while_noise_falls: bool = False  # the share holds while the noise falls
     memory: str = "churn"  # tracked plans age at the churn rate, or ("rerun") at most 1 - churn
     z: float = 1.645  # "z": one-sided 5%
-    max_iterations: int = 1500  # hard cap
-    select_reserve: int = 100  # innovation stops at the latest this many before the cap
+    max_iterations: Optional[int] = None  # hard cap on the run (None: the controller's iterations)
+    select_share: float = 0.1  # the cap's last share kept for select-only
+    select_end: str = "settled"  # how select-only ends: "settled" or "floor" (see the module docs)
+    select_window: float = 1.0  # the churn cap: plan changes per person after innovation stops
+    settle_window: float = 0.5  # the score and noise window, in plan changes per person
 
 
 class AdaptiveShare(InnovationShare):
@@ -174,13 +219,18 @@ class AdaptiveShare(InnovationShare):
         p = self.params = params
         for name, value, allowed in (("share_rule", p.share_rule, SHARE_RULES),
                                      ("stop_test", p.stop_test, STOP_TESTS),
-                                     ("memory", p.memory, MEMORIES)):
+                                     ("memory", p.memory, MEMORIES),
+                                     ("select_end", p.select_end, SELECT_ENDS)):
             if value not in allowed:
                 raise ValueError(f"unknown {name} {value!r}; one of {allowed}")
         if not 0 < p.start < 1:  # at 0 no new plans, at 1 no re-runs (no placebos)
             raise ValueError("start must be between 0 and 1")
         if not 0 <= p.share_min < p.share_max <= 1:
             raise ValueError("need 0 <= share_min < share_max <= 1")
+        if not 0 <= p.select_share < 1:
+            raise ValueError("select_share must be in [0, 1)")
+        if p.select_window <= 0 or not 0 < p.settle_window <= p.select_window:
+            raise ValueError("need 0 < settle_window <= select_window")
         if p.share_rule == "excess" and p.share_min <= 0:
             # at 0 nothing new is made: the gain stops being measured
             raise ValueError("the excess rule needs share_min > 0")
@@ -198,6 +248,10 @@ class AdaptiveShare(InnovationShare):
         self.kind_totals = np.zeros((4, len(self.innov)))  # per kind: weight, sum, sum of squares, sum of w^2
         self.churn = 0.0
         self.clock = 0.0  # the churn rate summed while innovating
+        self.max_iterations = p.max_iterations  # None: set from the controller at startup
+        self.select_clock = 0.0  # the churn rate summed since innovation stopped
+        self.settling: list = []  # select-only: (select_clock, score, noise) at each iteration
+        self.stop_reason: Optional[str] = None
         self.history: list[tuple[float, Optional[float]]] = []  # (clock, N) at each iteration's end
         self.waited = 0.0  # the clock since the stop condition began to hold
         self.noise_floor: Optional[float] = None  # N when innovation stopped
@@ -210,7 +264,10 @@ class AdaptiveShare(InnovationShare):
     # ------------------------------------------------------------ learning
     def on_startup(self, controller) -> None:
         self.controller = controller
-        self.seed = int(getattr(getattr(controller, "params", None), "seed", 0))
+        params = getattr(controller, "params", None)
+        self.seed = int(getattr(params, "seed", 0))
+        if self.max_iterations is None:
+            self.max_iterations = getattr(params, "iterations", None)
 
     def on_scored(self, state: IterationState, scores) -> None:
         if state.iteration == 0 or self.controller is None:
@@ -302,16 +359,45 @@ class AdaptiveShare(InnovationShare):
                 self.waited = self.waited + tick if done else 0.0
                 if stable or not p.hold_while_noise_falls:
                     self.update_share()
-            if self.waited >= 1.0 or nxt >= p.max_iterations - p.select_reserve:
+            cap = self.max_iterations
+            if self.waited >= 1.0 or (cap is not None and nxt >= cap - self.select_reserve()):
                 self.phase, self.select_start, self.share = "select", nxt, 0.0
                 if self.kind_share is not None:
                     self.kind_share = np.zeros_like(self.kind_share)
                 self.noise_floor = self.noise
         elif self.phase == "select":
-            if self._settled():
-                self.stop(state, it)
-        if self.stopped_at is None and nxt >= p.max_iterations:
-            self.stop(state, it)
+            reason = self._select_end(state)
+            if reason is not None:
+                self.stop(state, it, reason)
+        if self.stopped_at is None and self.max_iterations is not None and nxt >= self.max_iterations:
+            self.stop(state, it, "cap")
+
+    def select_reserve(self) -> int:
+        """Iterations kept for select-only at the end of the cap."""
+        return int(round(self.params.select_share * self.max_iterations))
+
+    def _select_end(self, state: IterationState) -> Optional[str]:
+        """Select-only: why the run ends after this iteration, or None."""
+        p = self.params
+        if p.select_end == "floor":
+            return "floor" if self._settled() else None
+        self.select_clock += self.churn
+        if self.select_clock >= p.select_window - CLOCK_EPS:
+            return "churn"
+        metrics = getattr(state, "metrics", None) or {}
+        score = metrics.get("score_executed")
+        if score is None or self.noise is None:
+            return None
+        self.settling.append((self.select_clock, float(score), float(self.noise)))
+        if self.select_clock < p.settle_window - CLOCK_EPS:  # the window starts at the innovation stop
+            return None
+        start = self.select_clock - p.settle_window - CLOCK_EPS
+        window = np.array([row[1:] for row in self.settling if row[0] > start])
+        if len(window) < 4:
+            return None
+        if _not_rising(window[:, 0]) and _not_rising(-window[:, 1]):
+            return "settled"
+        return None
 
     def _settled(self) -> bool:
         """Select-only: the noise is back to its value when innovation
@@ -386,8 +472,9 @@ class AdaptiveShare(InnovationShare):
         own = np.where(some, tau2 / (tau2 + se2) if tau2 > 0 else 0.0, 0.0)
         return own * mean + (1 - own) * pooled
 
-    def stop(self, state: IterationState, it: int) -> None:
+    def stop(self, state: IterationState, it: int, reason: str) -> None:
         self.stopped_at = it
+        self.stop_reason = reason
         self.phase = "done"
         state.stop = True
 
@@ -395,12 +482,25 @@ class AdaptiveShare(InnovationShare):
         d = {"policy": type(self).__name__, **asdict(self.params), "strategies": self.names,
              "share": self.share, "phase": self.phase, "gain": self.gain, "noise": self.noise,
              "se": self.se, "churn": self.churn, "select_start": self.select_start,
-             "stopped_at": self.stopped_at}
+             "stopped_at": self.stopped_at, "stop_reason": self.stop_reason,
+             "max_iterations_used": self.max_iterations, "select_clock": self.select_clock}
         if self.kind_share is not None:
             innov = [self.names[k] for k in self.innov]
             d["kind_share"] = dict(zip(innov, self.kind_share.tolist()))
             d["kind_gain"] = dict(zip(innov, self.kind_gain.tolist()))
         return d
+
+
+def _not_rising(y: np.ndarray) -> bool:
+    """Whether ``y``'s mean over its second half is no higher than over its
+    first, give or take the standard error of their difference. The spread
+    is from successive differences, so a steady trend doesn't count as
+    noise."""
+    h = len(y) // 2
+    first, second = y[: len(y) - h], y[len(y) - h:]
+    sd = float(np.std(np.diff(y), ddof=1)) / math.sqrt(2.0)
+    se = sd * math.sqrt(1.0 / len(first) + 1.0 / len(second))
+    return float(second.mean() - first.mean()) <= se
 
 
 def _variance_of_mean(totals) -> float:

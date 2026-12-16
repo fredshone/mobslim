@@ -223,7 +223,8 @@ src/mobslim/
 │   ├── hermes.py     HermesSim: whole-second queue model, Python reference kernel (+ Rust)
 │   ├── psim.py       PSim: whole-second steps on network partitions, Python reference kernel (+ Rust, threaded)
 │   ├── partition.py  splitting nodes between threads: Morton (traffic-balanced) or METIS (as matsim-rust)
-│   └── dsim.py       DSim: matsim-rust's parallel design, Rust kernel only (rust/mobslim-dsim)
+│   └── dsim.py       DSim: matsim-rust's parallel design, Rust kernel only (rust/mobslim-dsim;
+│                     passing links and kinematic waves: rust/mobslim-dsim-variants)
 ├── routing/
 │   ├── base.py       Router, TravelTime, RouterFactory protocols
 │   ├── dijkstra.py   time-dependent DijkstraRouter (Python reference, route_many)
@@ -447,7 +448,7 @@ controller = Controller(
                             write_events_interval=10),
 )
 result = controller.run()
-result.metrics_frame()            # one row per iteration: scores, stuck, per-mode tt/distance
+result.metrics_frame()            # one row per iteration: scores, unfinished plans, per-mode tt/distance
 result.scenario.population        # final plans with scores
 ```
 

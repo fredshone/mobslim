@@ -10,7 +10,12 @@ parameters (``mobsim._common.link_parameters``):
 * **Storage capacity**: ``length * lanes / effective_cell_size *
   storage_capacity_factor`` vehicles (at least the link's own flow, and ≥ 1);
   full links block upstream vehicles (spillback).
-* **FIFO**: only the vehicle at the head of a link's queue may leave.
+* **FIFO**: only the vehicle at the head of a link's queue may leave
+  (MATSim's ``PassingQ`` is not supported: ``link_dynamics="fifo"`` only;
+  nor are kinematic waves: ``traffic_dynamics="queue"`` only).
+* **Vehicles**: each leg drives its mode's vehicle (or the person's own),
+  with its PCE and maximum speed (see
+  :class:`~mobslim.mobsim._common.LegVehicles`).
 * **Stuck time**: a vehicle blocked for ``stuck_time`` seconds is pushed on
   regardless of storage.
 
@@ -40,7 +45,8 @@ arrive; finish a teleport), and executes it when it comes up:
 
 With ``scenario.transit``, pt legs ride scheduled trips, which are agents
 too (see :mod:`mobslim.mobsim._agentsim_transit`). Storage and flow count
-PCE (cars 1, trips their type's).
+PCE (cars 1, trips their type's). Walks to and from the network
+(``scenario.access_egress_mode``) are as in the QSim.
 
 Without spillback (no link ever full), the two simulations produce the same
 trajectories. Because each transition is an agent's own decision point,
@@ -73,12 +79,15 @@ from mobslim.events import (
 from mobslim.mobsim._agentsim_transit import _TransitMixin
 from mobslim.mobsim._common import (
     EPS,
+    access_egress,
     ceil_step,
+    check_link_dynamics,
     check_timing,
+    check_traffic_dynamics,
     fire,
+    leg_vehicles,
     link_parameters,
     none_if_nan,
-    person_pce,
     planned_end,
     round_steps,
     route_teleports,
@@ -108,8 +117,12 @@ class AgentSimParams:
     continuous_time: bool = True
     junction_delays: bool = False
     rounding: str = "nearest"
+    link_dynamics: str = "fifo"  # FIFO links only
+    traffic_dynamics: str = "queue"  # queue dynamics only
 
     def __post_init__(self):
+        check_link_dynamics("AgentSim", self.link_dynamics, passing=False)
+        check_traffic_dynamics("AgentSim", self.traffic_dynamics, kinematic_waves=False)
         if not self.retry_interval > 0 or not math.isfinite(self.retry_interval):
             raise ValueError("retry_interval must be a positive, finite number of seconds.")
         check_timing("AgentSim", self.continuous_time, self.junction_delays, self.rounding,
@@ -177,14 +190,16 @@ _MAX_CHAIN = 256  # longest blocking chain walked before settling for a looser b
 class _Agent:
     __slots__ = ("index", "act", "last_act", "leg", "rpos", "rend", "link", "earliest",
                  "transition", "blocked_since", "retry_at", "distance", "done",
-                 "ride", "ride_end", "has_stale", "pce")
+                 "ride", "ride_end", "has_stale", "pce", "weight", "free_time")
     is_trip = False  # transit vehicles are ``_agentsim_transit._Trip``
 
-    def __init__(self, index: int, first_act: int, last_act: int, transition, pce: float = 1.0):
+    def __init__(self, index: int, first_act: int, last_act: int, transition, weight: float = 1.0):
         self.index = index
-        # storage and flow of the person's vehicle (its mode's PCE), times
-        # their weight; also their places in a transit vehicle
-        self.pce = pce
+        self.weight = weight  # their places in a transit vehicle
+        # storage and flow of the current leg's vehicle (its PCE times the
+        # person's weight), and its free-flow time per link
+        self.pce = weight
+        self.free_time: list = []
         self.act = first_act  # global index of the current (or last) activity
         self.last_act = last_act
         self.leg: Optional[int] = None  # global index of the current leg
@@ -292,6 +307,23 @@ class _AgentSimRun(_TransitMixin):
         self.n_plan_links = len(self.route)
         self.leg_transit = plans.mode_legs(self.modes.transit_modes).tolist()
         self._leave_transition = _AgentSimRun._leave_link
+        # each leg's vehicle: its PCE, and its free-flow times per link
+        vehicles = leg_vehicles(scenario, plans)
+        self.leg_pce = vehicles.pce.tolist()
+        self.leg_class = vehicles.speed_class.tolist()
+        class_free = vehicles.free_times(net)
+        if self.whole:
+            class_free = round_steps(class_free, cfg.rounding).astype(float)
+        self.class_free = [free_time] + [c.tolist() for c in class_free[1:]]
+        # walks to and from the network
+        self.ae = ae = access_egress(scenario, plans)
+        if ae is not None:
+            self.walk_mode = ae.mode
+            self.leg_walks = ae.walks.tolist()
+            self.walk_steps = list(zip(ae.access_time.tolist(), ae.egress_time.tolist()))
+            self.walk_distance = list(zip(ae.access_distance.tolist(), ae.egress_distance.tolist()))
+        else:
+            self.leg_walks = [False] * plans.n_legs
 
         nan = math.nan
         self.t_act_start = [nan] * plans.n_acts
@@ -304,11 +336,8 @@ class _AgentSimRun(_TransitMixin):
 
         offsets = plans.act_offsets.tolist()
         end_activity = _AgentSimRun._end_activity
-        pce = person_pce(scenario, plans)
-        if weights is not None:
-            pce = pce * weights
-        pce = pce.tolist()
-        self.agents = [_Agent(i, offsets[i], offsets[i + 1] - 1, end_activity, pce[i])
+        weight = [1.0] * plans.n_plans if weights is None else weights.tolist()
+        self.agents = [_Agent(i, offsets[i], offsets[i + 1] - 1, end_activity, weight[i])
                        for i in range(plans.n_plans)]
         self.n_persons = plans.n_plans
         self.transit = scenario.transit
@@ -453,7 +482,7 @@ class _AgentSimRun(_TransitMixin):
             leg_departure=self.t_departure, leg_arrival=self.t_arrival,
             link_enter=self.t_enter[:self.n_plan_links], stuck=self.t_stuck,
             teleport_distance=self.t_teleport,
-            network_modes=self.scenario.modes.network_modes,
+            network_modes=self.scenario.modes.network_modes, access_egress=self.ae,
             **({} if self.transit is None else self._transit_results()),
         )
 
@@ -482,12 +511,70 @@ class _AgentSimRun(_TransitMixin):
         leg = agent.leg = a - agent.index
         origin = self.act_node[a]
         self.t_departure[leg] = self.now
+        if self.leg_walks[leg]:  # walks to the network first
+            if self.on_departure:
+                fire(self.on_departure, PersonDeparture(self.now, agent.index, self.walk_mode, origin))
+            self.schedule(self.now + self.walk_steps[leg][0], agent, _AgentSimRun._access_done)
+            return
         if self.on_departure:
             fire(self.on_departure, PersonDeparture(self.now, agent.index, self.leg_mode[leg], origin))
+        self._start_leg(agent)
+
+    def _access_done(self, agent: _Agent) -> None:
+        """The walk to the network ends (MATSim's walk arrival and stage
+        activity); the vehicle departs."""
+        self.last_progress = self.now
+        leg, now, p = agent.leg, self.now, agent.index
+        node = self.act_node[agent.act]
+        if self.on_teleport:
+            fire(self.on_teleport, Teleportation(now, p, self.walk_mode, self.walk_distance[leg][0]))
+        if self.on_arrival:
+            fire(self.on_arrival, PersonArrival(now, p, self.walk_mode, node))
+        self._stage_activity(agent, node, self.leg_mode[leg])
+        self._start_leg(agent)
+
+    def _stage_activity(self, agent: _Agent, node: int, then: str) -> None:
+        """MATSim's stage activity between the legs of a trip (``"car
+        interaction"``), and the departure of the next one (mode ``then``)."""
+        now, p = self.now, agent.index
+        stage = f"{self.leg_mode[agent.leg]} interaction"
+        if self.on_act_start:
+            fire(self.on_act_start, ActivityStart(now, p, stage, node))
+        if self.on_act_end:
+            fire(self.on_act_end, ActivityEnd(now, p, stage, node))
+        if self.on_departure:
+            fire(self.on_departure, PersonDeparture(now, p, then, node))
+
+    def _leg_done(self, agent: _Agent) -> None:
+        """The vehicle's leg (or a teleport) ends: arrival, or first the walk
+        from the network."""
+        leg = agent.leg
+        if not self.leg_walks[leg]:
+            self._arrive(agent)
+            return
+        node = self.act_node[agent.act + 1]
+        if self.on_arrival:
+            fire(self.on_arrival, PersonArrival(self.now, agent.index, self.leg_mode[leg], node))
+        self._stage_activity(agent, node, self.walk_mode)
+        self.schedule(self.now + self.walk_steps[leg][1], agent, _AgentSimRun._egress_done)
+
+    def _egress_done(self, agent: _Agent) -> None:
+        self.last_progress = self.now
+        if self.on_teleport:
+            fire(self.on_teleport, Teleportation(
+                self.now, agent.index, self.walk_mode, self.walk_distance[agent.leg][1]))
+        self._arrive(agent, self.walk_mode)
+
+    def _start_leg(self, agent: _Agent) -> None:
+        """The leg proper: drive, ride pt or teleport."""
+        leg = agent.leg
+        a = agent.act
         if self.leg_network[leg]:
+            agent.pce = self.leg_pce[leg] * agent.weight
+            agent.free_time = self.class_free[self.leg_class[leg]]
             r0, r1 = self.route_offsets[leg], self.route_offsets[leg + 1]
             if r0 == r1:
-                self._arrive(agent)
+                self._leg_done(agent)
                 return
             agent.rpos, agent.rend = r0, r1
             agent.transition = _AgentSimRun._enter_route
@@ -528,14 +615,14 @@ class _AgentSimRun(_TransitMixin):
         if self.on_teleport:
             fire(self.on_teleport, Teleportation(
                 self.now, agent.index, self.leg_mode[agent.leg], agent.distance))
-        self._arrive(agent)
+        self._leg_done(agent)
 
-    def _arrive(self, agent: _Agent) -> None:
+    def _arrive(self, agent: _Agent, mode: Optional[str] = None) -> None:
         leg = agent.leg
         self.t_arrival[leg] = self.now
         if self.on_arrival:
             fire(self.on_arrival, PersonArrival(
-                self.now, agent.index, self.leg_mode[leg], self.act_node[agent.act + 1]))
+                self.now, agent.index, mode or self.leg_mode[leg], self.act_node[agent.act + 1]))
         agent.leg = None
         agent.act += 1
         if self.junction:  # the activity starts one second later
@@ -580,7 +667,7 @@ class _AgentSimRun(_TransitMixin):
             fire(self.on_enter, LinkEnter(now, agent.index, link.index))
         agent.link = link
         agent.transition = _AgentSimRun._leave_link
-        earliest = agent.earliest = now + link.free_time
+        earliest = agent.earliest = now + agent.free_time[link.index]
         if agent.rpos + 1 < agent.rend:  # crosses a junction after it
             earliest = agent.earliest = earliest + self.junction
         link.occupied += agent.pce
@@ -599,7 +686,7 @@ class _AgentSimRun(_TransitMixin):
         next_pos = agent.rpos + 1
         if next_pos == agent.rend:  # last link of the route: arrive
             self._pop_head(link)
-            self._arrive(agent)
+            self._leg_done(agent)
             return
         nxt = self.route[next_pos]
         if nxt.occupied >= nxt.storage and not self.is_stuck(agent):
@@ -630,7 +717,7 @@ class _AgentSimRun(_TransitMixin):
         if self.on_enter:
             fire(self.on_enter, LinkEnter(now, agent.index, nxt.index))
         agent.link = nxt
-        earliest = agent.earliest = now + nxt.free_time
+        earliest = agent.earliest = now + agent.free_time[nxt.index]
         if next_pos + 1 < agent.rend:  # crosses a junction after it
             earliest = agent.earliest = earliest + self.junction
         nxt.occupied += agent.pce

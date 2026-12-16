@@ -35,6 +35,19 @@ Nagel, 2005):
   leaving before `minimal_duration` pays `early_departure` per hour.
 * **Legs cost.** Each leg pays its mode's constant, plus utility per hour
   of travel and per metre (or per unit of money spent on distance).
+* **Walks to and from the network cost as walking.** When legs walk to and
+  from their links (MATSim's `accessEgressModeToLink`), a leg's time is door
+  to door. Its walks add the walk mode's constant, its distance terms, and
+  the difference between walking's and the main mode's utility per hour for
+  the time walked. They also add the walk mode's daily constant, once a
+  day, if the person did not walk anyway. MATSim scores the walks as
+  separate legs, and the totals are the same: it, too, charges a mode's
+  constant once per trip.
+* **Pt trips pay fares.** Each pt trip pays the first fare rule that
+  applies to it (a flat price, a price by distance as MATSim's distance
+  based fares, or by zones), and a day's fares can be capped. What a person
+  pays costs `fare_factor · marginal_utility_of_money` per unit. See
+  [Configuration](configuration.md#pt-fares).
 * **The night wraps round.** The first and last activities of the day are
   scored as one overnight activity if they have the same type, for example
   home from the evening to the next morning.

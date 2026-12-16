@@ -41,12 +41,23 @@ matsim-rust frees the storage when the vehicle enters the buffer, so each
 link holds about one second's flow more; ``buffer_in_storage=False`` does
 that.
 
+**Kinematic waves** (``traffic_dynamics="kinematic_waves"``, MATSim's):
+space freed on a link reaches its entry side as a hole, ``max(hole time,
+1)`` ticks after it was freed (where the storage is freed: when the vehicle
+crosses the node, or with ``buffer_in_storage=False`` enters the buffer, as
+MATSim makes its holes); a node moves a vehicle into a link only while the
+link's inflow capacity is positive (see :class:`~mobslim.mobsim._common.Inflow`).
+Departures face storage only.
+
 **Determinism.** Trajectories do not depend on the number of threads or
 the partition (``tests/test_dsim.py`` checks it); events come in a
 canonical order (by second, person, step). They depend on ``seed``.
 
 Only the compiled kernel exists (``rust/mobslim-dsim``; ``uv sync --group
-rust``).
+rust``). Passing links and kinematic waves run in a binary of their own,
+``mobslim_dsim_variants`` (rust/mobslim-dsim-variants, the same source):
+the default, FIFO links with queue traffic, runs 8-20% faster in a binary
+holding no other kernel.
 
 **Transit** follows the shared rules (``tests/test_transit.py``) on the
 same clock as the other whole-second mobsims (see
@@ -70,12 +81,18 @@ import numpy as np
 
 from mobslim.events import EventsManager
 from mobslim.mobsim._common import (
+    check_link_dynamics,
     check_timing,
+    check_traffic_dynamics,
     link_parameters,
-    round_steps,
     validate,
 )
-from mobslim.mobsim.hermes import _event_mask, kernel_bins, kernel_results
+from mobslim.mobsim.hermes import (
+    KernelLegs,
+    _event_mask,
+    kernel_bins,
+    kernel_results,
+)
 from mobslim.mobsim.partition import METHODS as PARTITIONERS
 from mobslim.mobsim.partition import partition
 from mobslim.mobsim.psim import psim_inputs
@@ -87,11 +104,27 @@ try:  # the compiled kernel (rust/mobslim-dsim); optional
     import mobslim_dsim as _rust
 except ImportError:  # pragma: no cover - depends on the build
     _rust = None
+try:  # its passing-link and kinematic-wave kernels (rust/mobslim-dsim-variants)
+    import mobslim_dsim_variants as _rust_variants
+except ImportError:  # pragma: no cover - depends on the build
+    _rust_variants = None
 
 
 def rust_available() -> bool:
     """Whether the compiled kernel (``mobslim_dsim``) is installed."""
     return _rust is not None
+
+
+def variants_available() -> bool:
+    """Whether the kernels for passing links and kinematic waves
+    (``mobslim_dsim_variants``) are installed."""
+    return _rust_variants is not None
+
+
+def _is_default(params: "DSimParams") -> bool:
+    """Whether ``params`` run the default kernel (FIFO links, queue traffic),
+    which ``mobslim_dsim`` holds; the others are ``mobslim_dsim_variants``'s."""
+    return params.link_dynamics == "fifo" and params.traffic_dynamics == "queue"
 
 
 @dataclass(frozen=True)
@@ -114,8 +147,13 @@ class DSimParams:
     continuous_time: bool = False
     junction_delays: bool = True
     rounding: str = "down"
+    link_dynamics: str = "fifo"  # or "passing" (see HermesSimParams)
+    # "queue" or "kinematic_waves" (see the module notes)
+    traffic_dynamics: str = "queue"
 
     def __post_init__(self):
+        check_link_dynamics("DSim", self.link_dynamics)
+        check_traffic_dynamics("DSim", self.traffic_dynamics)
         if not self.stuck_time > 0:
             raise ValueError("stuck_time must be positive (inf disables it).")
         if self.threads is not None and self.threads < 1:
@@ -145,10 +183,16 @@ class DSim:
     def __init__(self, params: DSimParams = DSimParams(), weights=None):
         self.params = params
         _no_weights(weights)
-        if _rust is None:
+        if _is_default(params) and _rust is None:
             raise ImportError(
                 "DSim needs the mobslim_dsim extension (rust/mobslim-dsim; "
                 "`uv sync --group rust` builds it when cargo is installed)."
+            )
+        if not _is_default(params) and _rust_variants is None:
+            raise ImportError(
+                "DSim with passing links or kinematic waves needs the mobslim_dsim_variants "
+                "extension (rust/mobslim-dsim-variants; `uv sync --group rust` builds it "
+                "when cargo is installed)."
             )
 
     @property
@@ -185,36 +229,40 @@ class DSim:
         cfg = self.params
         if cfg.validate_routes:
             validate(scenario, plans)
-        inputs, tele_distance = dsim_inputs(scenario, plans, cfg, _event_mask(events))
+        inputs, legs = dsim_inputs(scenario, plans, cfg, _event_mask(events))
         net = scenario.network
         if node_part is None:
             node_part = partition(net, plans, self.threads, cfg.partitioner)
         node_part = np.asarray(node_part, dtype=np.int64)
         bins = traversal_bins and kernel_bins(*traversal_bins)
-        out = _rust.run(**inputs, node_part=node_part,
-                        n_parts=int(np.max(node_part, initial=0)) + 1, seed=int(cfg.seed),
-                        buffer_in_storage=bool(cfg.buffer_in_storage), **(bins or {}),
-                        link_times=bool(link_times))
-        return kernel_results(scenario, plans, events, inputs, tele_distance, out,
+        kernel = _rust if _is_default(cfg) else _rust_variants
+        out = kernel.run(**inputs, node_part=node_part,
+                         n_parts=int(np.max(node_part, initial=0)) + 1, seed=int(cfg.seed),
+                         buffer_in_storage=bool(cfg.buffer_in_storage), **(bins or {}),
+                         link_times=bool(link_times))
+        return kernel_results(scenario, plans, events, inputs, legs, out,
                               traversal_bins, link_times)
 
 
 def dsim_inputs(scenario: Scenario, plans: PlanBatch, cfg: DSimParams,
-                 event_mask: int) -> tuple[dict, np.ndarray]:
-    """The kernel's keyword arguments (without the partition and seed), plus
-    each leg's teleport distance."""
-    inputs, tele_distance = psim_inputs(scenario, plans, cfg, event_mask)
-    free_time, headway, _ = link_parameters(
+                 event_mask: int) -> tuple[dict, "KernelLegs"]:
+    """The kernel's keyword arguments (without the partition and seed), and
+    what else the run needs of the legs (see
+    :func:`~mobslim.mobsim.hermes.kernel_inputs`)."""
+    inputs, legs = psim_inputs(scenario, plans, cfg, event_mask)
+    _, headway, _ = link_parameters(
         scenario.network, cfg.flow_capacity_factor, cfg.storage_capacity_factor,
         cfg.effective_cell_size)
+    # per speed class and link: the free-speed time, rounded (at least 1 s)
+    queue_steps = np.maximum(inputs.pop("class_free_steps"), 1)
     del inputs["free_steps"], inputs["headway"], inputs["rs_node"]
     if scenario.transit is None:
         inputs["rs_link"] = np.zeros(0, dtype=np.int64)
     else:
         s = scenario.transit.schedule
         inputs["rs_link"] = s.stop_link[s.rs_stop].astype(np.int64)
-    inputs["queue_steps"] = np.maximum(round_steps(free_time, cfg.rounding), 1)
+    inputs["queue_steps"] = queue_steps
     headway = np.asarray(headway, dtype=float)
     with np.errstate(divide="ignore"):
         inputs["cap"] = np.where(np.isfinite(headway), 1.0 / headway, 0.0)
-    return inputs, tele_distance
+    return inputs, legs

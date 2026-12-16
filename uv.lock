@@ -1054,6 +1054,7 @@ docs = [
 ]
 rust = [
     { name = "mobslim-dsim" },
+    { name = "mobslim-dsim-variants" },
     { name = "mobslim-hermes" },
     { name = "mobslim-io" },
     { name = "mobslim-psim" },
@@ -1089,6 +1090,7 @@ docs = [
 ]
 rust = [
     { name = "mobslim-dsim", directory = "rust/mobslim-dsim" },
+    { name = "mobslim-dsim-variants", directory = "rust/mobslim-dsim-variants" },
     { name = "mobslim-hermes", directory = "rust/mobslim-hermes" },
     { name = "mobslim-io", directory = "rust/mobslim-io" },
     { name = "mobslim-psim", directory = "rust/mobslim-psim" },
@@ -1099,6 +1101,17 @@ rust = [
 name = "mobslim-dsim"
 version = "0.1.0"
 source = { directory = "rust/mobslim-dsim" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "numpy", specifier = ">=2.0" }]
+
+[[package]]
+name = "mobslim-dsim-variants"
+version = "0.1.0"
+source = { directory = "rust/mobslim-dsim-variants" }
 dependencies = [
     { name = "numpy" },
 ]

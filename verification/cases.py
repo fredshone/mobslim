@@ -61,7 +61,11 @@ MOBSIMS = {
 if dsim_available():  # no Python kernel
     MOBSIMS["dsim"] = lambda **kw: DSim(DSimParams(**kw))
 
-_L2 = {("controller", "lastIteration"): 0}  # one iteration: the input plans, no replanning
+# MATSim writes output_experienced_plans: the scores of the last iteration's
+# executions, what mobslim's scores of one execution compare with (a plan's
+# stored score may be averaged over iterations)
+_EXPERIENCED = {("scoring", "writeExperiencedPlans"): "true"}
+_L2 = {("controller", "lastIteration"): 0, **_EXPERIENCED}  # one iteration: the input plans, no replanning
 
 
 def _equil_l2(name, plans, capacity=None, description=""):
@@ -94,7 +98,8 @@ CASES.append(Case(
     transit_walk=(3 / 3.6, 1.0),
     description="900 agents, car grid and a train line: mixed traffic, stops, boardings"))
 
-_L1 = {("controller", "lastIteration"): 0, ("scoring", "writeScoreExplanations"): "true"}
+_L1 = {("controller", "lastIteration"): 0, ("scoring", "writeScoreExplanations"): "true",
+       **_EXPERIENCED}
 _UNIFORM = {("activityParams", "typicalDurationScoreComputation"): "uniform"}
 
 CASES += [
@@ -112,13 +117,15 @@ CASES += [
 
 
 CASES += [
-    Case("equil-100.l3", "l3", "equil", params={("controller", "lastIteration"): 50}, seeds=5,
+    Case("equil-100.l3", "l3", "equil", params={("controller", "lastIteration"): 50, **_EXPERIENCED},
+         seeds=5,
          description="equil, 100 agents, BestScore + ReRoute, 51 iterations"),
     Case("equil-2000-cap0.5.l3", "l3", "equil",
          params={("controller", "lastIteration"): 50, ("plans", "inputPlansFile"): "plans2000.xml.gz",
-                 ("qsim", "flowCapacityFactor"): 0.5, ("qsim", "storageCapacityFactor"): 0.5},
+                 ("qsim", "flowCapacityFactor"): 0.5, ("qsim", "storageCapacityFactor"): 0.5,
+                 **_EXPERIENCED},
          seeds=5, description="equil, 2000 agents at capacity x0.5: route choice under congestion"),
-    Case("pt-tutorial.l3", "l3", "pt-tutorial", "0.config.xml", seeds=5,
+    Case("pt-tutorial.l3", "l3", "pt-tutorial", "0.config.xml", params=dict(_EXPERIENCED), seeds=5,
          description="pt-tutorial as shipped: 51 iterations with time and car/pt mode choice"),
 ]
 

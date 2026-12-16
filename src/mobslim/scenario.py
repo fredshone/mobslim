@@ -43,6 +43,22 @@ class Scenario:
     mode_max_speeds: Mapping[str, float] = field(default_factory=dict)
     # network mode -> PCE of each person's own vehicle, per person index (NaN: the mode's)
     person_pce: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    # network mode -> maximum speed [m/s] of each person's own vehicle, per
+    # person index (NaN: the mode's); the mobsims cap it, routing does not
+    person_vehicle_speeds: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    # network modes routed at their free-flow times, never the learned ones
+    # (Modes.free_speed_routed; e.g. Open Berlin's bike)
+    free_speed_routed_modes: frozenset = frozenset()
+    # the only link modes routed on the network (MATSim's routing.networkModes;
+    # None: all link modes); the others must be in teleported_modes (see Modes)
+    network_routed_modes: Optional[frozenset] = None
+    # routed mode -> the mode whose vehicles' learned times it routes at
+    # (MATSim's separateModes; None: one table from all vehicles; see Modes)
+    travel_time_sources: Optional[Mapping[str, str]] = None
+    # walks to and from the network (MATSim's accessEgressType=
+    # accessEgressModeToLink): this teleported mode's (e.g. "walk"); None:
+    # legs start and end on their links (see mobsim._common.AccessEgress)
+    access_egress_mode: Optional[str] = None
     # each person's initial activity end times (a replanning.context.InitialEndTimes),
     # set by the controllers when a strategy mutates around them; None: not kept
     initial_end_times: Optional[Any] = field(default=None, repr=False)
@@ -50,7 +66,9 @@ class Scenario:
     @cached_property
     def modes(self) -> Modes:
         return Modes(self.network, self.teleported_modes, self.transit, self.person_max_speeds,
-                     self.simulated_modes, self.mode_pce, self.mode_max_speeds)
+                     self.simulated_modes, self.mode_pce, self.mode_max_speeds,
+                     self.free_speed_routed_modes, self.network_routed_modes,
+                     self.travel_time_sources)
 
     def with_population(self, population: Population) -> "Scenario":
         return replace(self, population=population)

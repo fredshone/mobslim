@@ -2,6 +2,7 @@
 best plans' load, and the adaptive share (see
 :mod:`mobslim.replanning.adaptive`)."""
 
+import json
 import math
 from types import SimpleNamespace
 
@@ -241,7 +242,8 @@ def state(it):
 
 def test_params_are_checked():
     for kw in ({"share_rule": "nonsense"}, {"stop_test": "nonsense"}, {"start": 1.0}, {"start": 0.0},
-               {"share_max": 0.0},
+               {"share_max": 0.0}, {"select_end": "nonsense"}, {"select_share": 1.0},
+               {"settle_window": 2.0}, {"select_window": 0.0},
                {"share_rule": "excess", "share_min": 0.0}):
         with pytest.raises(ValueError):
             policy(**kw)
@@ -486,7 +488,7 @@ def test_variance_of_a_weighted_mean():
 
 
 def test_select_only_ends_once_the_noise_is_back_to_its_value_at_the_stop():
-    p = policy()
+    p = policy(select_end="floor")
     p.phase, p.select_start, p.noise_floor = "select", 3, 1.0
     for it, z in enumerate([2, 4, 3, 2, 1.5, 1.1, 0.99, 0.9], start=3):
         p.noise = z
@@ -494,7 +496,7 @@ def test_select_only_ends_once_the_noise_is_back_to_its_value_at_the_stop():
         p.on_iteration_end(st)
         if p.stopped_at is not None:
             break
-    assert p.stopped_at == 9 and st.stop
+    assert p.stopped_at == 9 and st.stop and p.stop_reason == "floor"
 
 
 def test_innovation_stops_before_the_cap():
@@ -505,8 +507,83 @@ def test_innovation_stops_before_the_cap():
         p.on_iteration_end(st)
         if p.stopped_at is not None:
             break
-    # forced off 100 iterations before the cap; the noise unchanged, at its floor at once
-    assert p.select_start == 100 and p.stopped_at == 100
+    # forced off with 10% of the cap left; nobody changes plan (churn 0), so
+    # no settle window fills, and the cap ends the run
+    assert p.select_start == 180 and p.stopped_at == 199 and p.stop_reason == "cap"
+    q = policy(max_iterations=200, select_end="floor", select_share=0.5)
+    q.gain, q.noise = 1.0, 0.1
+    for it in range(200):
+        q.on_iteration_end(state(it))
+        if q.stopped_at is not None:
+            break
+    # the first runs' rule: the noise unchanged, at its floor at once
+    assert q.select_start == 100 and q.stopped_at == 100 and q.stop_reason == "floor"
+
+
+def test_the_cap_defaults_to_the_controllers_iterations():
+    p = policy()
+    assert p.max_iterations is None
+    p.on_startup(SimpleNamespace(params=SimpleNamespace(seed=3, iterations=300)))
+    assert p.max_iterations == 300 and p.select_reserve() == 30
+    q = policy(max_iterations=1000)
+    q.on_startup(SimpleNamespace(params=SimpleNamespace(seed=3, iterations=300)))
+    assert q.max_iterations == 1000  # set explicitly: kept
+
+
+def select_only(p, persons=1000):
+    """``p`` just after innovation stopped (at iteration 10), for persons."""
+    p.phase, p.select_start, p.noise_floor = "select", 10, 1.0
+    p.prev_key = np.zeros(persons)
+    return p
+
+
+def select_state(it, score):
+    st = IterationState(it, False, None)
+    st.metrics = {"score_executed": score}
+    return st
+
+
+def run_select(p, scores, noises, churn):
+    """Select-only iterations from 10: ``(the iteration the run ended, why)``."""
+    for k, (y, z) in enumerate(zip(scores, noises)):
+        p.churn, p.noise = churn, z
+        p.on_iteration_end(select_state(10 + k, y))
+        if p.stopped_at is not None:
+            return p.stopped_at, p.stop_reason
+    return None, None
+
+
+RISING = [70.0 + 0.1 * k + 0.01 * (-1) ** k for k in range(200)]  # a clear upward trend
+FALLING = [2.0 - 0.005 * k + 0.001 * (-1) ** k for k in range(200)]
+FLAT_SCORE = [73.0 + 0.01 * (-1) ** k for k in range(200)]
+FLAT_NOISE = [1.5 + 0.001 * (-1) ** k for k in range(200)]
+
+
+def test_select_only_ends_after_one_plan_change_per_person():
+    # the score still rising and the noise still falling: only the churn cap
+    # ends it, once the churn rate sums to 1 (4 iterations at 0.25)
+    p = select_only(policy())
+    assert run_select(p, RISING, FALLING, churn=0.25) == (13, "churn")
+    assert p.select_clock == pytest.approx(1.0)
+
+
+def test_select_only_ends_once_the_score_and_the_noise_have_settled():
+    # churn 0.05: the settle window, half a plan change per person, is 10
+    # iterations, starting at the innovation stop; both flat end it there
+    p = select_only(policy())
+    assert run_select(p, FLAT_SCORE, FLAT_NOISE, churn=0.05) == (19, "settled")
+
+
+@pytest.mark.parametrize("scores, noises", [(FLAT_SCORE, FALLING), (RISING, FLAT_NOISE)])
+def test_select_only_goes_on_while_the_score_or_the_noise_still_moves(scores, noises):
+    # one settled alone isn't enough: the churn cap ends it (20 iterations at 0.05)
+    p = select_only(policy())
+    assert run_select(p, scores, noises, churn=0.05) == (29, "churn")
+
+
+def test_select_only_ends_at_the_iteration_cap():
+    p = select_only(policy(max_iterations=15))
+    assert run_select(p, RISING, FALLING, churn=0.05) == (14, "cap")
 
 
 def run_grid(kind, pol, iterations, seed=1, persons=800):
@@ -543,6 +620,16 @@ def test_adaptive_share_runs_are_reproducible_and_stop(kw):
     assert len(a) <= 200 and a[-1]["share"] == 0.0 and a[-1]["phase"] in ("select", "done")
 
 
+def test_the_summary_says_which_test_ended_the_run(tmp_path):
+    pol = AdaptiveShare(grids.strategies(), AdaptiveShareParams(max_iterations=40, share_max=0.5))
+    stats = InnovationStatsListener(tmp_path, policy=pol, flush_every=0)
+    grids.controller("multimodal", seed=1, iterations=40, strategies_=pol,
+                     listeners=[stats, pol], persons=200).run()
+    stop = json.loads((tmp_path / "final_summary.json").read_text())["stop"]
+    assert stop["stop_reason"] == pol.stop_reason and stop["stop_reason"] is not None
+    assert stop["stopped_at"] == pol.stopped_at and stop["select_start"] == pol.select_start
+
+
 def test_share_holds_while_the_noise_falls():
     p = policy(share_rule="excess", share_min=0.05, hold_while_noise_falls=True)
     for it, z in enumerate([9, 8, 7, 6, 5, 5, 5]):  # the noise falls until 4
@@ -559,7 +646,7 @@ def test_share_holds_while_the_noise_falls():
 
 def test_z_select_end_allows_for_the_noises_standard_error():
     for test, ends in (("mean", False), ("z", True)):
-        p = policy(stop_test=test)
+        p = policy(stop_test=test, select_end="floor")
         p.phase, p.select_start, p.noise_floor = "select", 3, 1.0
         p.noise, p.se_noise = 1.1, 0.1  # within 1.645 standard errors of the floor
         p.on_iteration_end(state(3))
@@ -571,7 +658,10 @@ def test_run_ids_name_their_stop_test():
 
     d = AdaptiveShareParams()
     assert d.stop_test == "mean" and d.per_kind and d.share_max == 0.5  # the defaults
-    assert adaptive_params("kind-ratio-churnclock-cap50", 1500) == AdaptiveShareParams(max_iterations=1500)
+    assert adaptive_params("kind-ratio-churnclock-cap50-settled", 1500) == AdaptiveShareParams(max_iterations=1500)
+    # ids without settled: the first runs' select-only end, 100 iterations kept for it
+    first = adaptive_params("kind-ratio-churnclock-cap50", 1500)
+    assert first.select_end == "floor" and round(first.select_share * 1500) == 100
     assert adaptive_params("share-ratio-churnclock-ztest", 1500).stop_test == "z"
     # ids without ztest run the mean test
     old = adaptive_params("kind-ratio-churnclock", 1500)
@@ -600,3 +690,43 @@ def test_rerun_memory_keeps_plans_for_the_wait_to_run_again():
         p.churn = q.churn = churn
         assert p.age_rate() == pytest.approx(by_churn) and q.age_rate() == pytest.approx(by_rerun)
     assert adaptive_params("kind-ratio-churnclock-rerunmemory-cap90", 1500).memory == "rerun"
+
+
+def test_innovate_only_limits_the_strategies():
+    """``innovate_only``: those persons innovate at the share, with the named
+    strategies only (Open Berlin's freight: ReRoute); ``select_only`` wins."""
+    from mobslim.replanning import (
+        ChangeExpBetaSelector,
+        PlanStrategy,
+        RandomSelector,
+        Reroute,
+        StrategyManager,
+        SubtourModeChoice,
+        TimeAllocationMutator,
+    )
+    from mobslim.replanning.adaptive import InnovationShare
+
+    reroute = PlanStrategy(RandomSelector(), [Reroute()], name="ReRoute")
+    base = StrategyManager([
+        (0.6, PlanStrategy(ChangeExpBetaSelector())),
+        (0.15, reroute),
+        (0.15, PlanStrategy(RandomSelector(), [SubtourModeChoice(["car", "pt"], ["car"]), Reroute()])),
+        (0.1, PlanStrategy(RandomSelector(), [TimeAllocationMutator(), Reroute()])),
+    ], max_plans=3)
+    policy = InnovationShare(base)
+    policy.share = 0.5
+    n = 4000
+    freight = np.arange(n) % 2 == 0
+    policy.innovate_only = (freight, {"ReRoute"})
+    codes = policy.choose_many(1, np.random.default_rng(1), n)
+    innovating = codes != 0
+    assert set(codes[freight & innovating].tolist()) == {1}
+    assert set(codes[~freight & innovating].tolist()) == {1, 2, 3}
+    for group in (freight, ~freight):  # both innovate at the share
+        assert abs(innovating[group].mean() - 0.5) < 0.05
+    policy.select_only = np.arange(n) < 100
+    codes = policy.choose_many(1, np.random.default_rng(2), n)
+    assert (codes[:100] == 0).all()
+    policy.innovate_only = (freight, {"nothing"})
+    with pytest.raises(ValueError, match="innovate_only"):
+        policy.choose_many(1, np.random.default_rng(3), n)

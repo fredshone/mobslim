@@ -42,7 +42,9 @@ def test_scores_match_matsim(name):
         pytest.skip("no layer-1 reference")
     params, unsupported = scoring_params(cfg)
     assert unsupported == []
-    matsim, _ = runner.matsim_scores(d / "output_plans.xml.gz")
+    # MATSim's experienced scores (one execution), or its plan scores where
+    # those are the same (one iteration, learning rate 1)
+    matsim = runner.matsim_experienced_scores(d, cfg)
     modes = (cfg.get("transit", "transitModes") or "pt").split(",")
     plans = experienced.experienced_plans(events, link_length, modes)
     ours = experienced.score_plans(CharyparNagelScorer(params), plans)

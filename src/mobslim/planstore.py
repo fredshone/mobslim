@@ -85,15 +85,46 @@ def _capacity(arrays: dict) -> dict:
     return cap
 
 
+# how many lineages back a store remembers where its rows came from
+ORIGIN_DEPTH = 3
+
+
 class _Lineage:
-    """The buffers a chain of appends shares, and how far they are filled."""
+    """The buffers a chain of appends shares, and how far they are filled.
 
-    __slots__ = ("token", "arrays", "tip")
+    ``origin``: ``{token: (rows, depth)}`` for recent ancestor lineages
+    (up to :data:`ORIGIN_DEPTH` back): this lineage's row ``i`` is that
+    lineage's row ``rows[i]`` (``-1``: none, a row appended there later;
+    ``rows`` ``None``: the same row), so state
+    kept per row (score averaging) can follow the rows (see
+    :meth:`PlanStore.rows_from`)."""
 
-    def __init__(self, arrays: dict, tip: tuple):
+    __slots__ = ("token", "arrays", "tip", "origin")
+
+    def __init__(self, arrays: dict, tip: tuple, parent: "Optional[_Lineage]" = None,
+                 rows: Optional[np.ndarray] = None):
         self.token = uuid.uuid4().int  # unique across processes
         self.arrays = arrays
         self.tip = tip  # counts of the newest snapshot
+        self.origin = {} if parent is None else _origin(parent, rows)
+
+
+def _origin(parent: _Lineage, rows: Optional[np.ndarray]) -> dict:
+    """A child lineage's origin: ``parent``'s rows ``rows`` (``None``: the
+    same rows), and through it ``parent``'s own recent ancestors."""
+    out = {parent.token: (rows, 1)}
+    for token, (older, depth) in parent.origin.items():
+        if depth < ORIGIN_DEPTH:
+            if rows is None:
+                composed = older
+            elif older is None:
+                composed = rows
+            else:  # parent rows appended after its origin have none there
+                ok = (rows >= 0) & (rows < len(older))
+                composed = np.full(len(rows), -1, dtype=np.int64)
+                composed[ok] = older[rows[ok]]
+            out[token] = (composed, depth + 1)
+    return out
 
 
 def csr_gather(offsets: np.ndarray, rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -251,10 +282,10 @@ class PlanStore:
                 arrays = self._copy_into({u: max(new_n[i], int(cap[u] * (1 + headroom)))
                                           for i, u in enumerate(_UNITS)})
                 lin.arrays = arrays  # same lineage: rows are unchanged
-        else:  # not the tip: branch into a new lineage
+        else:  # not the tip: branch into a new lineage (the same rows, then the new)
             arrays = self._copy_into({u: int(new_n[i] * (1 + headroom)) or new_n[i]
                                       for i, u in enumerate(_UNITS)})
-            lin = _Lineage(arrays, n)
+            lin = _Lineage(arrays, n, parent=lin)
 
         act_types, modes = list(self.act_types), list(self.modes)
         type_codes = _vocab_table(batch.act_types, act_types, {t: i for i, t in enumerate(act_types)})
@@ -355,7 +386,20 @@ class PlanStore:
     def compact(self, rows) -> "PlanStore":
         """A new lineage holding only ``rows``, in that order (row ``rows[i]``
         becomes row ``i``)."""
-        return PlanStore.from_batch(self.take(rows))
+        rows = np.asarray(rows, dtype=np.int64)
+        store = PlanStore.from_batch(self.take(rows))
+        store._lin.origin = _origin(self._lin, rows.copy())
+        return store
+
+    def rows_from(self, token: int) -> Optional[np.ndarray]:
+        """Where this store's rows were in the lineage ``token`` (an
+        earlier store's :attr:`token`): row ``i`` was row ``rows[i]`` (``-1``,
+        or ``i`` past the end of ``rows``: it was not there); ``None`` if they
+        are the same rows. ``KeyError`` if ``token`` is not this
+        lineage or one of its recent ancestors (see ``ORIGIN_DEPTH``)."""
+        if token == self._lin.token:
+            return None
+        return self._lin.origin[token][0]
 
     def plan_elements(self, row: int) -> tuple:
         """Row ``row`` as ``Activity, Leg, ..., Activity`` objects."""

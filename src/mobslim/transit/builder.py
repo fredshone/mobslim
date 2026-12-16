@@ -51,10 +51,11 @@ class TransitBuilder:
         return self
 
     def stop(self, stop_id: Hashable, x: float, y: float, *, link: Optional[Hashable] = None,
-             blocking: bool = False):
+             blocking: bool = False, attributes: Optional[dict] = None):
+        """``attributes``: the stop's attributes, e.g. ``{"fare_zone": "A"}``."""
         if stop_id in self._stops:
             raise ValueError(f"Duplicate stop {stop_id!r}.")
-        self._stops[stop_id] = (stop_id, x, y, link, blocking)
+        self._stops[stop_id] = (stop_id, x, y, link, blocking, dict(attributes or {}))
         return self
 
     def route(self, line: Hashable, route: Hashable, *, mode: str, links: Sequence[Hashable],

@@ -37,8 +37,9 @@ class _Required:
 
 REQUIRED = _Required()
 
-# value types: float int bool str time path strlist
-TYPES = ("float", "int", "bool", "str", "time", "path", "strlist")
+# value types: float int bool str time path strlist table (a list of rows,
+# each a mapping of numbers with the keys ``columns``)
+TYPES = ("float", "int", "bool", "str", "time", "path", "strlist", "strmap", "table")
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class Param:
     min_exclusive: bool = False
     matsim: str = ""  # the MATSim param it corresponds to
     null_means: str = ""  # what null stands for (derived values)
+    columns: tuple = ()  # a table's row keys
 
     def __post_init__(self):
         assert self.type in TYPES, self.type
@@ -119,9 +121,48 @@ SCORING_ACTIVITY = Section({
     "minimal_duration": _time("shorter stays pay early_departure", "minimalDuration"),
 }, "Utility parameters of one activity type (MATSim activityParams).")
 
+FARE_RULE = Section({
+    "type": Param("str", REQUIRED, "how the fare is priced", choices=("flat", "distance", "zones")),
+    "price": Param("float", 0.0, "flat: the price of a trip", min=0),
+    "distance": Param("str", "stops_beeline", "distance: straight line from the first boarding "
+                      "to the last alighting stop (MATSim), or the distance ridden",
+                      choices=("stops_beeline", "in_vehicle")),
+    "classes": Param("table", [], "distance: intercept + slope * distance of the first class "
+                     "whose max_distance (m; .inf: unbounded) is at least the distance; beyond "
+                     "the last, the rule does not apply", columns=("max_distance", "intercept", "slope"),
+                     matsim="DistanceBasedPtFareParams distance classes"),
+    "zone_prices": Param("table", [], "zones: the price of the row with the most zones not above "
+                         "the number of distinct zones the trip boards or alights in (rows "
+                         "start at 1 zone)", columns=("zones", "price")),
+    "zone_attribute": Param("str", None, "the transit stop attribute naming each stop's zone",
+                            nullable=True),
+    "min_fare": Param("float", 0.0, "the least a trip pays under this rule", min=0,
+                      matsim="minFare"),
+    "modes": Param("strlist", [], "only trips whose rides are all of these route modes "
+                   "(empty: any)"),
+    "zones": Param("strlist", [], "only trips that board first and alight last in these zones "
+                   "(zone_attribute; empty: anywhere)"),
+    "transaction_partner": Param("str", "pt-operator", "money events' transactionPartner",
+                                 matsim="transactionPartner"),
+}, "One fare rule; a trip pays the first rule that applies (MATSim's chained pt fares).")
+
+FARES = Section({
+    "cap_factor": Param("float", None, "a person pays at most this times their dearest fare "
+                        "of the day (null: no cap)", nullable=True, min=1,
+                        matsim="ptFare upperBoundFactor (with applyUpperBound)"),
+    "daily_cap": Param("float", None, "a person pays at most this a day (null: no cap)",
+                       nullable=True, min=0),
+    "rules": MapOf(FARE_RULE, {}, "Fare rules by name, in order: each pt trip pays the first "
+                   "that applies; a trip none applies to is free.", key="name"),
+}, "Pt fares: each pt trip's price, paid at fare_factor * marginal_utility_of_money "
+   "(scores only: mobsims and routers ignore them, as MATSim's).")
+
 SCORING = Section({
     "learning_rate": Param("float", 1.0, "score averaging: new = (1-lr) old + lr observed",
                            min=0, min_exclusive=True, matsim="learningRate"),
+    "average_from": Param("float", None, "fraction of the iterations after which each plan's "
+                          "score is the mean of its executions since (null: never)",
+                          nullable=True, min=0, matsim="fractionOfIterationsToStartScoreMSA"),
     "performing": _util(6.0, "util/h of performing an activity", "performing"),
     "late_arrival": _util(-18.0, "util/h after latest_start_time", "lateArrival"),
     "early_departure": _util(0.0, "util/h before earliest_end_time / minimal_duration",
@@ -131,6 +172,8 @@ SCORING = Section({
                         null_means="pt's marginal_utility_of_traveling"),
     "utility_of_line_switch": _util(-1.0, "util per pt line switch", "utilityOfLineSwitch"),
     "marginal_utility_of_money": _util(1.0, "util per money unit", "marginalUtilityOfMoney"),
+    "fare_factor": _util(1.0, "share of pt fares a person pays (e.g. 0.5: half price)", "",
+                         min=0),
     "stuck_penalty": _util(None, "util for a person who got stuck", "abortedPlanScore",
                            nullable=True,
                            null_means="24 h at the worst of late_arrival, early_departure, "
@@ -140,6 +183,7 @@ SCORING = Section({
     "activities": MapOf(SCORING_ACTIVITY, {},
                         "Per activity type. A type in the plans without an entry is an error.",
                         key="type"),
+    "fares": FARES,
 }, "Charypar-Nagel scoring (MATSim scoring module).")
 
 
@@ -182,7 +226,18 @@ STRATEGIES: dict[str, Section] = {
                                         matsim="subtourModeChoice.considerCarAvailability"),
         proba_single_trip=Param("float", 0.0, "probability of changing one trip instead",
                                 min=0,
-                                matsim="subtourModeChoice.probaForRandomSingleTripMode")),
+                                matsim="subtourModeChoice.probaForRandomSingleTripMode"),
+        behavior=Param("str", "betweenAllAndFewerConstraints",
+                       "betweenAllAndFewerConstraints: also open plans and the whole day, "
+                       "top-level subtours may move vehicles; fromSpecifiedModesToSpecifiedModes: "
+                       "closed subtours that keep vehicles in place",
+                       choices=("betweenAllAndFewerConstraints",
+                                "fromSpecifiedModesToSpecifiedModes"),
+                       matsim="subtourModeChoice.behavior"),
+        on_mixed=Param("str", "raise",
+                       "a picked subtour mixing a chain-based and another mode: raise (as "
+                       "MATSim) or skip such subtours",
+                       choices=("raise", "skip"))),
 }
 STRATEGY_DOCS = {
     "change_exp_beta": "switch plans by score differences (MATSim ChangeExpBeta)",
@@ -284,6 +339,14 @@ SCHEMA = Section({
         "rounding": Param("str", None, "with whole seconds, road and teleport times round to "
                           "the nearest second or down; null: the mobsim's own (dsim: down; "
                           "others: nearest)", nullable=True, choices=("nearest", "down")),
+        "link_dynamics": Param("str", "fifo", "who may leave a link: the first in (fifo), or "
+                               "the first that may (passing: MATSim's PassingQ; not agentsim)",
+                               choices=("fifo", "passing"), matsim="linkDynamics"),
+        "traffic_dynamics": Param("str", "queue", "how freed space reaches a link's upstream "
+                                  "end: at once (queue), or as a hole travelling back at 15 "
+                                  "km/h, with an inflow capacity (kinematic_waves: MATSim's "
+                                  "kinematicWaves; not agentsim)",
+                                  choices=("queue", "kinematic_waves"), matsim="trafficDynamics"),
         "hermes_backend": Param("str", "auto", "hermes only: kernel",
                                 choices=("auto", "rust", "python")),
         "agentsim_blocked": Param("str", "poll", "agentsim only: blocked agents",
@@ -313,6 +376,11 @@ SCHEMA = Section({
                                    "MATSim)", min=0, min_exclusive=True),
         "peak_start": Param("time", DEFAULT_PEAK[0], "start of the bins of bin_size", min=0),
         "peak_end": Param("time", DEFAULT_PEAK[1], "end of the bins of bin_size", min=0),
+        "sources": Param("strmap", None, "learn separately per mode: routed mode -> the mode "
+                         "whose vehicles' times it routes at (e.g. {car: car, ride: car, truck: "
+                         "truck}); network modes left out route at free flow (null: one table "
+                         "from all vehicles for every mode)", nullable=True,
+                         matsim="travelTimeCalculator.separateModes/analyzedModes"),
     }, "Travel-time learning between iterations."),
     "activity_links": Section({
         "modes": Param("strlist", ["car"], "activities are assigned to links that allow one of "
@@ -336,6 +404,10 @@ SCHEMA = Section({
     }, "Assigning activities to the link with the nearest midpoint before the first "
        "iteration (activities with a link in the plans keep it)."),
     "routing": Section({
+        "network_modes": Param("strlist", None, "the only link modes routed on the network; "
+                               "others links allow are teleported and need an entry in 'modes' "
+                               "(null: every link mode)", nullable=True,
+                               matsim="routing.networkModes"),
         "network_cost": Param("str", "time_distance", "what network routes minimise: MATSim's "
                               "travel disutility (time and distance, costed from scoring) or "
                               "travel time", choices=("time_distance", "time")),

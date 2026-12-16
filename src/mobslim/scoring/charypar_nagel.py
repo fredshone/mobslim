@@ -10,6 +10,7 @@ from mobslim.experience import (
     ExperiencedLeg,
     ExperiencedPlan,
 )
+from mobslim.scoring.fares import Fares, money_events
 from mobslim.scoring.params import (
     ACT_RELATIVE,
     ACT_T0,
@@ -144,8 +145,12 @@ class CharyparNagelScorer:
     def __init__(self, params: ScoringParams = ScoringParams(),
                  subpopulations: Optional[Mapping[str, ScoringParams]] = None,
                  subpopulation_attribute: str = "subpopulation",
-                 person_rules: Sequence = ()):
+                 person_rules: Sequence = (), fares: Optional[Fares] = None):
+        """``fares``: pt fares (:mod:`mobslim.scoring.fares`), the same for
+        every parameter set; ``None``: none."""
         self.params = params
+        self.fares = fares if fares else None
+        self.fare_schedule = None  # the transit schedule the fares price (set by scoring trajectories)
         self.subpopulations = dict(subpopulations or {})
         self.subpopulation_attribute = subpopulation_attribute
         self.person_rules = tuple(person_rules)
@@ -170,7 +175,9 @@ class CharyparNagelScorer:
         if name not in self.subpopulations:
             raise KeyError(f"No ScoringParams for subpopulation {name!r}.")
         if name not in self._subscorers:
-            self._subscorers[name] = CharyparNagelScorer(self.subpopulations[name])
+            sub = CharyparNagelScorer(self.subpopulations[name], fares=self.fares)
+            sub.fare_schedule = self.fare_schedule
+            self._subscorers[name] = sub
         return self._subscorers[name]
 
     # -- person parameters ------------------------------------------------------
@@ -253,17 +260,32 @@ class CharyparNagelScorer:
         p = params if params is not None else (
             self.params_for(attributes) if attributes else self.params)
         utility = sum(self.leg_utility(leg, p) for leg in plan.legs)
+        used = {leg.mode for leg in plan.legs}
+        if any(leg.walk is not None for leg in plan.legs):
+            used.add(p.walk_mode)
         utility += sum(p.mode(m).daily_constant + p.mode(m).daily_monetary_constant * p.marginal_utility_of_money
-                       for m in {leg.mode for leg in plan.legs})
+                       for m in used)
         intervals = list(_activity_intervals(plan.activities, p.day_length))
         if intervals:
             types = [t for t, _, _ in intervals]
             arrival = np.array([a for _, a, _ in intervals], dtype=float)
             departure = np.array([d for _, _, d in intervals], dtype=float)
             utility += float(self._activity_scores(p, types, arrival, departure).sum())
+        if self.fares is not None:
+            utility -= self._plan_fares(plan) * p.fare_factor * p.marginal_utility_of_money
         if plan.stuck:
             utility += p.stuck_penalty
         return utility
+
+    def _plan_fares(self, plan: ExperiencedPlan) -> float:
+        """The pt fares ``plan`` pays, capped (before the fare factor)."""
+        trips = [leg.rides for leg in plan.legs if leg.rides and leg.arrival_time is not None]
+        if not trips:
+            return 0.0
+        if self.fare_schedule is None:
+            raise ValueError("Scoring pt fares needs the transit schedule: set scorer.fare_schedule.")
+        fares = [self.fares.leg_fare(self.fare_schedule, rides)[0] for rides in trips]
+        return float(self.fares.cap(sum(fares), max(fares)))
 
     def leg_utility(self, leg: ExperiencedLeg, params: Optional[ScoringParams] = None) -> float:
         p = self.params if params is None else params
@@ -273,8 +295,15 @@ class CharyparNagelScorer:
             return m.constant
         if leg.rides is not None:
             return self._pt_leg_utility(p, leg, m, tt)
-        return (m.constant + m.marginal_utility_of_traveling * tt / HOUR
-                + self._distance_utility(p, m, leg.distance))
+        u = (m.constant + m.marginal_utility_of_traveling * tt / HOUR
+             + self._distance_utility(p, m, leg.distance))
+        if leg.walk is not None:  # walks to and from the network: the walk mode's
+            w = p.mode(p.walk_mode)
+            walk_time, walk_distance = leg.walk
+            u += (w.constant
+                  + (w.marginal_utility_of_traveling - m.marginal_utility_of_traveling) * walk_time / HOUR
+                  + self._distance_utility(p, w, walk_distance))
+        return u
 
     @staticmethod
     def _distance_utility(p: ScoringParams, m, distance: float) -> float:
@@ -379,6 +408,17 @@ class CharyparNagelScorer:
             travel0 = np.where(arrived, travel, 0.0)
             distance = tr.leg_distance
             leg_u = const + beta_tt * travel0 / HOUR + _priced(beta_d, distance)
+            ae = tr.access_egress
+            walked = None
+            if ae is not None and ae.walks.any():
+                # walks to and from the network: their time and distance at the
+                # walk mode's parameters, its constant once per trip (MATSim)
+                walked = np.flatnonzero(ae.walks & arrived)
+                W = self._walk_rows(pp, leg_set[walked], leg_plan[walked])
+                m = money[walked] if np.ndim(money) else money
+                leg_u[walked] += (W[:, _CONST]
+                                  + (W[:, _BETA_TT] - beta_tt[walked]) * ae.time[walked] / HOUR
+                                  + _priced(W[:, _BETA_D] + W[:, _RATE] * m, ae.distance[walked]))
             if tr.transit_modes:
                 pt = np.flatnonzero(b.mode_legs(tr.transit_modes))
                 if len(pt):
@@ -394,14 +434,56 @@ class CharyparNagelScorer:
                 _, once = np.unique(leg_plan[legs] * len(b.modes) + b.leg_mode[legs], return_index=True)
                 legs = legs[once]
                 utility += np.bincount(leg_plan[legs], weights=daily[legs], minlength=n)
+            if walked is not None and len(walked):
+                # the walk mode's daily constants, for persons who walked to or
+                # from the network and used no leg of the walk mode
+                W_daily = W[:, _DAILY] + W[:, _DAILY_MONEY] * m
+                if np.any(W_daily != 0.0):
+                    persons, first = np.unique(leg_plan[walked], return_index=True)
+                    own = np.zeros(n, dtype=bool)
+                    mode_names = np.array(b.modes, dtype=object)
+                    walking = departed & (mode_names[b.leg_mode] == self._walk_modes_of(pp)[leg_set])
+                    own[leg_plan[walking]] = True
+                    keep = ~own[persons]
+                    utility += np.bincount(persons[keep], weights=W_daily[first[keep]], minlength=n)
 
         # -- activities: every scored interval, then one kernel call
         if b.n_acts:
             utility += self._activity_utility(tr, pp, n)
 
+        if self.fares is not None and tr.transit is not None:
+            utility -= self._fares_paid(tr, pp)
+
         stuck = np.flatnonzero(tr.stuck)
         utility[stuck] += pp.scalar("stuck_penalty", stuck)
         return utility
+
+    def _fares_paid(self, tr: Trajectories, pp: PersonParams) -> np.ndarray:
+        """Each person's disutility of their pt fares."""
+        self.fare_schedule = tr.transit.schedule
+        n = tr.plans.n_plans
+        fare, rule = self.fares.trajectory_fares(tr)
+        legs = np.flatnonzero(rule >= 0)
+        if not len(legs):
+            return np.zeros(n)
+        plan = tr.plans.plan_of_leg()[legs]
+        total = np.bincount(plan, weights=fare[legs], minlength=n)
+        dearest = np.zeros(n)
+        np.maximum.at(dearest, plan, fare[legs])
+        everyone = slice(None)
+        return (self.fares.cap(total, dearest) * pp.scalar("fare_factor", everyone)
+                * pp.scalar("marginal_utility_of_money", everyone))
+
+    def money_events(self, tr: Trajectories, attributes: Optional[PersonAttributes] = None,
+                     day_end: Optional[float] = None) -> list:
+        """MATSim's money events of the pt fares of ``tr``
+        (:func:`mobslim.scoring.fares.money_events`); refunds at ``day_end``
+        (default: the day length)."""
+        if self.fares is None or tr.transit is None:
+            return []
+        pp = self.person_params(attributes, tr.plans.n_plans)
+        return money_events(self.fares, tr, pp.scalar("fare_factor", slice(None)),
+                            self.params.day_length if day_end is None else day_end)
 
     def _pt_utility(self, tr, pp, pt, leg_plan, leg_set, const, beta_tt, beta_d, money, travel0):
         """Utility of pt legs ``pt`` (indices) if arrived; see :mod:`mobslim.scoring`."""
@@ -416,20 +498,7 @@ class CharyparNagelScorer:
         ride_d = np.bincount(lor, weights=tr.ride_distance(), minlength=n_legs)[pt]
         n_rides = np.diff(b.ride_offsets)[pt]
         plan = leg_plan[pt]
-        if pp.sets is self.sets:
-            walk_rows, walk_modes = self._walk, self._walk_modes
-        else:
-            walk_rows = walk_table(pp.sets)
-            walk_modes = np.array([p.walk_mode for p in pp.sets], dtype=object)
-        W = walk_rows[leg_set[pt]]
-        overrides = pp.of_kind("modes")
-        if overrides:
-            leg_walk_mode = walk_modes[leg_set[pt]]
-            for name, fld, col in overrides:
-                on = np.flatnonzero(leg_walk_mode == name)
-                v = col[plan[on]]
-                ok = ~np.isnan(v)
-                W[on[ok], M[fld]] = v[ok]
+        W = self._walk_rows(pp, leg_set[pt], plan)
         walk_beta_d = W[:, _BETA_D] + W[:, _RATE] * (money[pt] if np.ndim(money) else money)
         return (const[pt] + beta_tt[pt] * ride / HOUR
                 + pp.scalar("marginal_utility_of_waiting_pt", plan) * wait / HOUR
@@ -437,6 +506,27 @@ class CharyparNagelScorer:
                 + _priced(walk_beta_d, tr.leg_distance[pt] - ride_d)
                 + _priced(beta_d[pt], ride_d)
                 + pp.scalar("utility_of_line_switch", plan) * np.maximum(n_rides - 1, 0))
+
+    def _walk_modes_of(self, pp: PersonParams) -> np.ndarray:
+        """Each parameter set's walk mode."""
+        if pp.sets is self.sets:
+            return self._walk_modes
+        return np.array([p.walk_mode for p in pp.sets], dtype=object)
+
+    def _walk_rows(self, pp: PersonParams, sets: np.ndarray, plan: np.ndarray) -> np.ndarray:
+        """``(len(sets), fields)``: the walk mode's parameters of each leg's
+        set (``sets``), with the persons' (``plan``) own values."""
+        walk_rows = self._walk if pp.sets is self.sets else walk_table(pp.sets)
+        W = walk_rows[sets]
+        overrides = pp.of_kind("modes")
+        if overrides:
+            leg_walk_mode = self._walk_modes_of(pp)[sets]
+            for name, fld, col in overrides:
+                on = np.flatnonzero(leg_walk_mode == name)
+                v = col[plan[on]]
+                ok = ~np.isnan(v)
+                W[on[ok], M[fld]] = v[ok]
+        return W
 
     def _activity_utility(self, tr: Trajectories, pp: PersonParams, n: int) -> np.ndarray:
         b = tr.plans

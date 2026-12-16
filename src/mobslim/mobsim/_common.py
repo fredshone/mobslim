@@ -7,7 +7,10 @@ on how they schedule it.
 
 import copy
 import dataclasses
+import heapq
 import math
+from collections import deque
+from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
@@ -68,6 +71,7 @@ def link_parameters(
     flow_capacity_factor: float,
     storage_capacity_factor: float,
     effective_cell_size: float,
+    traffic_dynamics: str = "queue",
 ) -> tuple[list[float], list[float], list[float]]:
     """``(free_time, headway, storage)`` per link, as Python lists.
 
@@ -75,13 +79,87 @@ def link_parameters(
     * headway: ``1 / (capacity * flow_capacity_factor)`` [s/veh], capacity per
       link (not per lane) in veh/h, fractional (no rounding)
     * storage: ``length * lanes / effective_cell_size * storage_capacity_factor``
-      [veh], at least enough not to restrict the link's own flow, and at least 1
+      [veh], at least enough not to restrict the link's own flow, and at least 1;
+      with kinematic waves also at least ``capacity * (free-speed time + hole
+      time)``, so the holes do not restrict it either (MATSim's
+      ``calculateStorageCapacity``)
     """
     cap_per_s = net.capacity / 3600.0 * flow_capacity_factor
     free_time = net.free_speed_travel_times()
     storage = net.length * net.lanes / effective_cell_size * storage_capacity_factor
     storage = np.maximum(np.maximum(storage, free_time * cap_per_s), 1.0)
+    if traffic_dynamics == "kinematic_waves":
+        storage = np.maximum(storage, cap_per_s * (free_time + net.length / HOLE_SPEED))
     return free_time.tolist(), (1.0 / cap_per_s).tolist(), storage.tolist()
+
+
+# How a link's freed space reaches its upstream end: "queue" (at once, MATSim's
+# default) or "kinematic_waves" (MATSim's: a hole travels back at HOLE_SPEED,
+# and an inflow capacity limits entries)
+TRAFFIC_DYNAMICS = ("queue", "kinematic_waves")
+HOLE_SPEED = 15.0 / 3.6  # m/s (MATSim's HOLE_SPEED_KM_H)
+
+
+def check_traffic_dynamics(sim: str, traffic_dynamics: str, kinematic_waves: bool = True) -> None:
+    """``ValueError`` if ``sim`` cannot run ``traffic_dynamics``."""
+    if traffic_dynamics not in TRAFFIC_DYNAMICS:
+        raise ValueError(f"traffic_dynamics must be one of {TRAFFIC_DYNAMICS}, "
+                         f"not {traffic_dynamics!r}.")
+    if traffic_dynamics == "kinematic_waves" and not kinematic_waves:
+        raise ValueError(f"{sim} has queue traffic dynamics only (traffic_dynamics='queue'); "
+                         "QSim, HermesSim, PSim and DSim also run 'kinematic_waves'.")
+
+
+def kinematic_wave_parameters(net: Network, flow_capacity_factor: float,
+                              effective_cell_size: float) -> tuple[np.ndarray, np.ndarray]:
+    """``(hole_time, inflow_headway)`` per link, for kinematic waves.
+
+    * hole time: ``length / HOLE_SPEED`` [s], how long the space a vehicle
+      frees by leaving takes to reach the link's upstream end;
+    * inflow headway: ``1 / inflow capacity`` [s/veh], the inflow capacity
+      from the fundamental diagram, ``flow_capacity_factor * lanes /
+      effective_cell_size / (1 / HOLE_SPEED + 1 / freespeed)`` [veh/s]
+      (MATSim's ``INFLOW_FROM_FDIAG``, its default ``inflowCapacitySetting``).
+    """
+    hole_time = net.length / HOLE_SPEED
+    with np.errstate(divide="ignore"):
+        inflow = flow_capacity_factor * net.lanes / effective_cell_size / (
+            1.0 / HOLE_SPEED + 1.0 / net.freespeed)
+        return hole_time, 1.0 / inflow
+
+
+def inflow_ready(izero: float) -> int:
+    """The first whole second a link with inflow zero time ``izero`` accepts
+    a vehicle (see :class:`Inflow`): the first after ``izero``."""
+    return math.floor(izero + EPS) + 1
+
+
+class Inflow:
+    """Kinematic waves' inflow capacity, MATSim's ``accumulatedInflowCap``,
+    as one number per link: ``izero``, the time its accumulator is (or was)
+    at zero on the way up. MATSim refills the accumulator at the inflow
+    capacity ``r`` up to one second's worth (``r``), takes a vehicle while it
+    is positive and then subtracts the vehicle's PCE (so it may go negative).
+    With nodes moving before links, a check at second ``t`` sees the refill up
+    to ``t - 1``; so the accumulator is ``r * (t - izero)``, positive (a
+    vehicle may enter) when ``t > izero``, at most ``r`` when ``izero >= t -
+    1``, and a vehicle of PCE ``p`` adds ``p / r`` to ``izero``.
+
+    With 0.4 veh/s this takes vehicles at seconds 0, 2, 5, 7, 10, as MATSim.
+    These are static helpers: the mobsims keep ``izero`` in their own arrays.
+    """
+
+    @staticmethod
+    def accepts(izero: float, now: float) -> bool:
+        """Whether a link with ``izero`` takes a vehicle at ``now`` (more
+        than float noise after ``izero``, so an accumulator at zero refuses)."""
+        return now > izero + EPS
+
+    @staticmethod
+    def take(izero: float, now: float, pce: float, inflow_headway: float) -> float:
+        """``izero`` after a vehicle of ``pce`` enters at ``now``."""
+        base = now - 1.0
+        return (izero if izero > base else base) + pce * inflow_headway
 
 
 def route_teleports(scenario: Scenario, plans: PlanBatch) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -108,43 +186,224 @@ def route_teleports(scenario: Scenario, plans: PlanBatch) -> tuple[np.ndarray, n
     return legs, time, distance
 
 
-def person_pce(scenario: Scenario, plans: PlanBatch) -> np.ndarray:
-    """Passenger car equivalents of each plan's vehicle (plan ``i``: person
-    ``i``): those of the mode of its legs on the network
-    (``scenario.modes.pce``, default 1), or the person's own vehicle's
-    (``scenario.person_pce``). Raises :class:`SimulationError` for a plan
-    whose network legs are of modes of different PCEs (one vehicle per
-    person)."""
-    pce = np.ones(plans.n_plans)
-    of_mode = scenario.modes.pce
-    own = {m: c for m, c in scenario.person_pce.items() if m in plans.modes}
-    if not plans.n_legs or not (own or any(of_mode.get(m, 1.0) != 1.0 for m in plans.modes)):
-        return pce
-    is_net = plans.network_legs(scenario.modes.network_modes)
-    mode_pce = np.array([of_mode.get(m, 1.0) for m in plans.modes])
-    leg_pce = mode_pce[plans.leg_mode]
-    plan = plans.plan_of_leg()
-    for mode, col in own.items():
-        legs = np.flatnonzero(plans.leg_mode == plans.modes.index(mode))
-        theirs = np.asarray(col, dtype=float)[plan[legs]]
-        known = ~np.isnan(theirs)
-        leg_pce[legs[known]] = theirs[known]
-    hi, lo = np.ones(plans.n_plans), np.ones(plans.n_plans)
-    legs = np.flatnonzero(is_net)
+@dataclass(frozen=True, eq=False)
+class LegVehicles:
+    """The vehicle each leg drives on the network (MATSim's vehicle types).
+
+    * ``pce``: its passenger car equivalents (storage and flow it takes),
+      the mode's (``scenario.modes.pce``, default 1) or the person's own
+      vehicle's (``scenario.person_pce``); 1 for legs off the network.
+    * ``speed_class``: its maximum speed, as a class: ``class_speeds[c]``
+      [m/s], the mode's (``scenario.modes.max_speeds``) or the person's own
+      vehicle's (``scenario.person_vehicle_speeds``). Class 0 has none
+      (``inf``): the links' free speeds. A vehicle takes at least
+      ``length / min(free speed, maximum speed)`` on a link, as in MATSim.
+
+    A person takes the vehicle of each leg's mode, so one plan may drive a
+    car and ride a bike."""
+
+    pce: np.ndarray  # float64 (n_legs,)
+    speed_class: np.ndarray  # int64 (n_legs,)
+    class_speeds: np.ndarray  # float64 (n_classes,), [0] = inf
+
+    @property
+    def n_classes(self) -> int:
+        return len(self.class_speeds)
+
+    def free_times(self, network: Network) -> np.ndarray:
+        """``(n_classes, n_links)``: each class's free-flow time per link [s]."""
+        base = network.free_speed_travel_times()
+        out = np.empty((self.n_classes, network.n_links))
+        out[0] = base
+        length = np.asarray(network.length, dtype=float)
+        for c in range(1, self.n_classes):
+            out[c] = np.maximum(base, length / self.class_speeds[c])
+        return out
+
+
+def leg_vehicles(scenario: Scenario, plans: PlanBatch) -> LegVehicles:
+    """Each leg's vehicle (see :class:`LegVehicles`)."""
+    n = plans.n_legs
+    modes = scenario.modes
+    pce = np.ones(n)
+    speed = np.full(n, np.inf)
+    used = [m for m in plans.modes if m in modes.network_modes]
+    if used:
+        is_net = plans.network_legs(modes.network_modes)
+        plan = None
+        own = (scenario.person_pce, scenario.person_vehicle_speeds)
+        for mode in used:
+            legs = np.flatnonzero(is_net & (plans.leg_mode == plans.modes.index(mode)))
+            if not len(legs):
+                continue
+            pce[legs] = modes.pce.get(mode, 1.0)
+            speed[legs] = modes.max_speeds.get(mode, np.inf)
+            for theirs, out in zip(own, (pce, speed)):
+                col = theirs.get(mode)
+                if col is None:
+                    continue
+                if plan is None:
+                    plan = plans.plan_of_leg()
+                v = np.asarray(col, dtype=float)[plan[legs]]
+                known = ~np.isnan(v)
+                out[legs[known]] = v[known]
+    finite = np.unique(speed[np.isfinite(speed)])
+    speed_class = np.where(np.isinf(speed), 0, np.searchsorted(finite, speed) + 1)
+    return LegVehicles(pce, speed_class.astype(np.int64), np.concatenate([[np.inf], finite]))
+
+
+@dataclass(frozen=True, eq=False)
+class AccessEgress:
+    """Walks to and from the network (MATSim's ``routing.accessEgressType =
+    accessEgressModeToLink``), per leg.
+
+    A leg routed on the network (a network mode's, simulated or teleported
+    along its route) starts with a walk from its activity's coordinates to
+    the nearest point of the activity's link, and ends with one from the
+    nearest point of the next activity's link to its coordinates: the
+    beeline times the walk mode's ``beeline_distance_factor``, at its speed,
+    in whole seconds rounded down (MATSim's router truncates). An activity
+    without a link (at a node) is walked to from its node. The vehicle
+    departs when the access walk ends, and the person reaches the activity
+    when the egress walk ends; the leg's departure and arrival
+    (``Trajectories.leg_departure``, ``leg_arrival``) are door to door, as
+    MATSim's trips.
+    """
+
+    mode: str  # the walks' mode (scored with its parameters)
+    walks: np.ndarray  # bool (n_legs,): the leg has walks
+    access_time: np.ndarray  # float64 (n_legs,), whole seconds, 0 without walks
+    egress_time: np.ndarray
+    access_distance: np.ndarray  # float64 (n_legs,) [m]
+    egress_distance: np.ndarray
+
+    @property
+    def time(self) -> np.ndarray:
+        return self.access_time + self.egress_time
+
+    @property
+    def distance(self) -> np.ndarray:
+        return self.access_distance + self.egress_distance
+
+    def steps(self) -> tuple[np.ndarray, np.ndarray]:
+        """``(access, egress)`` in whole seconds per leg, ``-1`` for legs without walks."""
+        access = np.where(self.walks, self.access_time, -1).astype(np.int64)
+        egress = np.where(self.walks, self.egress_time, -1).astype(np.int64)
+        return access, egress
+
+
+def access_egress(scenario: Scenario, plans: PlanBatch) -> Optional[AccessEgress]:
+    """The legs' walks to and from the network (see :class:`AccessEgress`),
+    or ``None`` if the scenario has none (``scenario.access_egress_mode``)."""
+    mode = scenario.access_egress_mode
+    if mode is None:
+        return None
+    params = scenario.modes.teleported.get(mode)
+    if params is None:
+        raise ValueError(f"access_egress_mode {mode!r} is not a teleported mode.")
+    net = scenario.network
+    n = plans.n_legs
+    walks = plans.network_legs(scenario.modes.routed_network_modes)
+    times = [np.zeros(n), np.zeros(n)]
+    dists = [np.zeros(n), np.zeros(n)]
+    legs = np.flatnonzero(walks)
     if len(legs):
-        hi[:] = -np.inf
-        lo[:] = np.inf
-        np.maximum.at(hi, plan[legs], leg_pce[legs])
-        np.minimum.at(lo, plan[legs], leg_pce[legs])
-        none = np.isinf(hi)
-        hi[none] = lo[none] = 1.0
-    mixed = np.flatnonzero(hi != lo)
-    if len(mixed):
-        person = scenario.population.ids.id(int(mixed[0]))
-        raise SimulationError(
-            f"Person {person!r}: network legs of modes of different passenger car equivalents "
-            "(one vehicle per person is simulated).")
-    return hi
+        xy = plans.resolved_act_xy(net)
+        origin = plans.leg_origin_act()[legs]
+        for i, act in enumerate((origin, origin + 1)):
+            d = _distance_to_link(net, xy[act], plans.act_link[act], plans.act_node[act])
+            d *= params.beeline_distance_factor
+            dists[i][legs] = d
+            times[i][legs] = np.floor(d / params.speed + EPS)
+    return AccessEgress(mode, walks, times[0], times[1], dists[0], dists[1])
+
+
+def _distance_to_link(net: Network, xy: np.ndarray, link: np.ndarray,
+                      node: np.ndarray) -> np.ndarray:
+    """Distance from each point to the nearest point of its link (MATSim's
+    ``NetworkUtils.findNearestPointOnLink``: the segment between the link's
+    nodes), or to its node where it has no link (``-1``)."""
+    link = np.asarray(link, dtype=np.int64)
+    has = link >= 0
+    li = np.where(has, link, 0)
+    a = net.node_xy[net.from_node[li]]
+    b = np.where(has[:, None], net.node_xy[net.to_node[li]], net.node_xy[node])
+    a = np.where(has[:, None], a, b)
+    ab = b - a
+    sq = (ab * ab).sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        t = np.where(sq > 0, ((xy - a) * ab).sum(axis=1) / sq, 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    d = xy - (a + t[:, None] * ab)
+    return np.hypot(d[:, 0], d[:, 1])
+
+
+# How vehicles leave a link: "fifo" (only the first in, MATSim's FIFO) or
+# "passing" (the first that may leave, MATSim's PassingQ)
+LINK_DYNAMICS = ("fifo", "passing")
+
+
+def check_link_dynamics(sim: str, link_dynamics: str, passing: bool = True) -> None:
+    """``ValueError`` if ``sim`` cannot run ``link_dynamics``."""
+    if link_dynamics not in LINK_DYNAMICS:
+        raise ValueError(f"link_dynamics must be one of {LINK_DYNAMICS}, not {link_dynamics!r}.")
+    if link_dynamics == "passing" and not passing:
+        raise ValueError(f"{sim} has FIFO links only (link_dynamics='fifo'); "
+                         "QSim, HermesSim, PSim and DSim also run 'passing'.")
+
+
+class PassingQueue:
+    """A link's vehicles in the order they may leave (MATSim's ``PassingQ``):
+    by earliest exit, ties in order of entry, so a faster vehicle overtakes
+    a slower one that entered before it.
+
+    Entries are tuples holding the earliest exit at index ``key``. It takes
+    the deque operations the mobsims use on a FIFO link: ``append``,
+    ``popleft``, ``[0]`` (the first, which may change after an ``append``),
+    ``[0] = entry`` (the first, replaced in its place), and ``appendleft``,
+    which puts an entry first whatever its exit time (a transit vehicle
+    back from a stop)."""
+
+    __slots__ = ("_heap", "_n", "_key")
+
+    def __init__(self, key: int):
+        self._heap: list = []
+        self._n = 0
+        self._key = key
+
+    def append(self, entry) -> None:
+        self._n += 1
+        heapq.heappush(self._heap, (entry[self._key], self._n, entry))
+
+    def appendleft(self, entry) -> None:
+        self._n += 1
+        heapq.heappush(self._heap, (-math.inf, -self._n, entry))
+
+    def popleft(self):
+        return heapq.heappop(self._heap)[2]
+
+    def __getitem__(self, i: int):
+        if i != 0:
+            raise IndexError("a PassingQueue gives its first entry only")
+        return self._heap[0][2]
+
+    def __setitem__(self, i: int, entry) -> None:
+        if i != 0:
+            raise IndexError("a PassingQueue replaces its first entry only")
+        k, n, _ = self._heap[0]
+        self._heap[0] = (k, n, entry)
+
+    def __len__(self) -> int:
+        return len(self._heap)
+
+    def __bool__(self) -> bool:
+        return bool(self._heap)
+
+
+def link_queue(link_dynamics: str, key: int):
+    """An empty link queue: a deque (``"fifo"``) or a :class:`PassingQueue`
+    on entry index ``key``."""
+    return PassingQueue(key) if link_dynamics == "passing" else deque()
 
 
 def validate(scenario: Scenario, plans: PlanBatch, persons: Optional[np.ndarray] = None) -> None:
