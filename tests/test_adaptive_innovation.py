@@ -342,6 +342,36 @@ def test_placebos_rerun_best_plans_at_the_churn_rate_once_each():
     assert p.placebo.totals()[0].sum() == pytest.approx(placebos)
 
 
+def test_gain_and_placebos_come_only_from_the_persons_the_policy_steers():
+    """With ``use_sets``, agents of other strategy sets (freight replanning by
+    its own strategies) are neither placebos nor new plans: their re-runs
+    swing far more than persons' (Open Lausitz 1% stopped innovating at
+    iteration 9 on a noise that was mostly theirs)."""
+    p = policy()
+    codes = np.array([0] * 100 + [1] * 50 + [0] * 50)  # 100-149: freight
+    p.use_sets(SimpleNamespace(names=("person", "freight"), codes=codes), "person")
+    # iteration 1: persons 0-99 make plans that lose; freight 100-149 and
+    # persons 150-199 re-run their best (3 -> 3.5)
+    pop = population_with([[3.0, np.nan]] * 100 + [[3.0, 1.0]] * 100, [1] * 100 + [0] * 100)
+    scored(p, 1, pop, FakeRunner([1] * 100 + [0] * 100), [2.0] * 100 + [3.5] * 100)
+    assert p.placebo.used.any() and not p.placebo.used[100:150].any()
+    # iteration 2: persons' best plans 3.2 (0.2 above 3), freight's 50
+    pop = population_with([[3.0, 2.0]] * 100 + [[3.5, 1.0]] * 100, [1] * 100 + [0] * 100)
+    scored(p, 2, pop, FakeRunner([0] * 200), [2.0] * 100 + [50.0] * 50 + [3.2] * 50)
+    assert p.noise == pytest.approx(0.2) and p.gain == pytest.approx(0.0)
+
+
+def test_freight_innovations_are_not_the_policys_gain():
+    p = policy()
+    codes = np.array([1] * 50 + [0] * 50)  # 0-49: freight
+    p.use_sets(SimpleNamespace(names=("person", "freight"), codes=codes), "person")
+    # freight's new plans score 6 against a best of 3, persons' 2 against 3
+    pop = population_with([[3.0, np.nan]] * 100, [1] * 100)
+    scored(p, 1, pop, FakeRunner([1] * 100), [6.0] * 50 + [2.0] * 50)
+    assert p.aged.used[50:].any() and not p.aged.used[:50].any()
+    assert p.gain == pytest.approx(0.0)
+
+
 def test_placebos_are_drawn_from_the_run_seed():
     def placebos(seed):
         p = policy()

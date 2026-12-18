@@ -130,8 +130,8 @@ class Recorder(ControllerListener):
     def on_scored(self, state, scores):
         import numpy as np
 
-        if state.is_last:
-            self.last_scores = scores
+        # kept every iteration: an adaptive run's last is known only at its end
+        self.last_scores = scores
         # the mean executed score per subpopulation (as MATSim's scorestats_<subpopulation>)
         attrs = state.scenario.population.attributes
         self.sub_scores = {}
@@ -240,12 +240,40 @@ def child(name: str, variant: str, iterations: int | None) -> None:
     recorder = Recorder(out, controller.strategies, policy)
     controller.listeners.append(recorder)
     t = time.perf_counter()
-    controller.run()
+    result = controller.run()
     loop_s = time.perf_counter() - t
+    final = final_day(controller, result, out, recorder.last_scores)
     (out / "child.json").write_text(json.dumps({
-        "load_s": load_s, "loop_s": loop_s, "iterations": len(recorder.rows),
+        "load_s": load_s, "loop_s": loop_s, "iterations": len(recorder.rows), **final,
         "policy": policy.describe() if policy is not None and hasattr(policy, "describe") else None,
     }, indent=2, default=str))
+
+
+def final_day(controller, result, out: Path, last_scores) -> dict:
+    """The last iteration's day again, with its events, into
+    ``final-day/events.xml.gz`` (after the timed loop). An adaptive run stops
+    when its policy has settled, known only at the end of that iteration, so
+    the controller wrote no events for it; the final selected plans are the
+    ones that iteration executed, and HermesSim is deterministic, so this is
+    the same day: checked by scoring it (``final_day_same``)."""
+    import numpy as np
+
+    from mobslim.events import EventsManager, EventsXMLWriter
+    from mobslim.scoring import score_all
+
+    sc = result.scenario
+    d = out / "final-day"
+    d.mkdir(exist_ok=True)
+    events = EventsManager([EventsXMLWriter(d / "events.xml.gz", sc.network, sc.population, sc.transit)])
+    t = time.perf_counter()
+    trajectories = controller.mobsim.run(sc, events)
+    controller._money_events(events, trajectories, sc)
+    events.finish()
+    seconds = time.perf_counter() - t
+    scores = np.asarray(score_all(controller.scorer, trajectories, sc.population.attributes), dtype=float)
+    same = last_scores is not None and bool(np.allclose(scores, np.asarray(last_scores, dtype=float),
+                                                        atol=1e-9, equal_nan=True))
+    return {"final_day_s": seconds, "final_day_score": float(np.nanmean(scores)), "final_day_same": same}
 
 
 def run(name: str, variant: str, iterations: int | None = None, force: bool = False) -> Path:

@@ -1,11 +1,14 @@
 """Tables and charts for the open models page, from ``showcase/results/openmodels.json``.
 
-Writes ``docs/_generated/openmodels_{machine,headline,correctness,<model>}.md``
-and ``docs/_static/showcase/openmodels_{<model>,links}_{light,dark}.svg``:
+Writes ``docs/_generated/openmodels_{machine,headline,correctness,counts,<model>}.md``
+and ``docs/_static/showcase/openmodels_{<model>,<model>_day,links,counts}_{light,dark}.svg``:
 per model, the mean executed score against iterations and against
 wall-clock time (MATSim, MobSlim on MATSim's schedule, MobSlim with adaptive
 innovation) and the trip mode shares over the iterations; for all models,
-the last day's vehicles per road link, MATSim against MobSlim.
+the last day's vehicles per road link, MATSim against MobSlim, and both
+against the count stations; per model, the last day's departures and car
+speeds per hour and mode shares per distance band, with tables of
+vehicle-km, trip times and distances, and activity durations.
 """
 
 from __future__ import annotations
@@ -128,12 +131,16 @@ def model_md(m: dict) -> str:
     if day:
         a, b = day["matsim"], day["mobslim"]
         modes = [k for k in MODES if k in a["share"] or k in b["share"]]
-        out += ["", f"Persons' trips on the last day ({day['iteration']['matsim']}):", "",
+        run = dict(RUNS).get("adaptive" if day.get("variant") == "adaptive" else "mobslim")
+        out += ["", f"Persons' trips on the last day (MATSim's {day['iteration']['matsim']}; "
+                f"{run}, {day['iteration']['mobslim']}):", "",
                 "| Mode | Share, MATSim | Share, MobSlim | Minutes, MATSim | Minutes, MobSlim |",
                 "|---|---:|---:|---:|---:|"]
         for k in modes:
             out.append(f"| {k} | {100 * a['share'].get(k, 0):.1f}% | {100 * b['share'].get(k, 0):.1f}% | "
                        f"{a['minutes'].get(k, float('nan')):.1f} | {b['minutes'].get(k, float('nan')):.1f} |")
+    if day and "traffic" in day:
+        out += _day_tables(day)
     finals = {slug: r.get("final_scores") for slug, r in runs.items() if r.get("final_scores")}
     if finals:
         subs = sorted({s for f in finals.values() for s in f}, key=lambda s: (s != "person", s))
@@ -146,6 +153,69 @@ def model_md(m: dict) -> str:
                     for slug, _ in RUNS if slug in finals]
             out.append(f"| {s} | {n:,} | " + " | ".join(vals) + " |")
     return "\n".join(out) + "\n"
+
+
+def _f(x, fmt="{:,.0f}") -> str:
+    return "–" if x is None or (isinstance(x, float) and np.isnan(x)) else fmt.format(x)
+
+
+def _day_tables(day: dict) -> list[str]:
+    """The last day's network totals, trip distributions, distance bands and activity durations."""
+    a, b = day["traffic"]["matsim"], day["traffic"]["mobslim"]
+    out = ["", "Road traffic on the last day, per vehicle mode (as simulated, not scaled to the population; "
+           "vehicle-km count every link entered, its whole length):", "",
+           "| Vehicle mode | Vehicle-km, MATSim | Vehicle-km, MobSlim | Vehicle-hours, MATSim | "
+           "Vehicle-hours, MobSlim | km/h, MATSim | km/h, MobSlim |",
+           "|---|---:|---:|---:|---:|---:|---:|"]
+    for k in sorted(set(a) | set(b), key=lambda k: -max(a.get(k, {}).get("vkm", 0), b.get(k, {}).get("vkm", 0))):
+        x, y = a.get(k, {}), b.get(k, {})
+        out.append(f"| {k} | {_f(x.get('vkm'))} | {_f(y.get('vkm'))} | {_f(x.get('vh'))} | {_f(y.get('vh'))} | "
+                   f"{_f(x.get('kmh'), '{:.1f}')} | {_f(y.get('kmh'), '{:.1f}')} |")
+    da, db = day["distributions"]["matsim"], day["distributions"]["mobslim"]
+    out += ["", "Persons' door-to-door trip times [min] and straight-line distances [km], median "
+            "(10th–90th percentile):", "",
+            "| Mode | Minutes, MATSim | Minutes, MobSlim | km, MATSim | km, MobSlim |", "|---|---:|---:|---:|---:|"]
+
+    def q(v, fmt):
+        return "–" if not v else f"{fmt.format(v[2])} ({fmt.format(v[0])}–{fmt.format(v[4])})"
+
+    for k in MODES:
+        if k in da["minutes"] or k in db["minutes"]:
+            out.append(f"| {k} | {q(da['minutes'].get(k), '{:.0f}')} | {q(db['minutes'].get(k), '{:.0f}')} | "
+                       f"{q(da['km'].get(k), '{:.1f}')} | {q(db['km'].get(k), '{:.1f}')} |")
+    edges = da["bands"]["edges"]
+    labels = [f"{edges[i]:g}–{edges[i + 1]:g}" if edges[i + 1] != "inf" else f"{edges[i]:g}+"
+              for i in range(len(edges) - 1)]
+    out += ["", "Persons' mode shares per straight-line distance band [km], MATSim / MobSlim:", "",
+            "| Mode | " + " | ".join(labels) + " |", "|---|" + "---:|" * len(labels)]
+    for k in MODES:
+        sa, sb = da["bands"]["share"].get(k), db["bands"]["share"].get(k)
+        if sa is None and sb is None:
+            continue
+        cells = [f"{100 * (sa[i] if sa else 0):.0f} / {100 * (sb[i] if sb else 0):.0f}" for i in range(len(labels))]
+        out.append(f"| {k} | " + " | ".join(cells) + " |")
+    aa, ab = day["activities"]["matsim"], day["activities"]["mobslim"]
+    out += ["", "Persons' activity durations [min], median (interquartile range), activities with a start "
+            "and an end:", "", "| Activity | Activities, MATSim | MATSim | MobSlim |", "|---|---:|---:|---:|"]
+    for k in sorted(aa, key=lambda k: -aa[k]["n"]):
+        x, y = aa[k], ab.get(k)
+        fy = f"{y['q'][1]:.0f} ({y['q'][0]:.0f}–{y['q'][2]:.0f})" if y else "–"
+        out.append(f"| {k} | {x['n']:,} | {x['q'][1]:.0f} ({x['q'][0]:.0f}–{x['q'][2]:.0f}) | {fy} |")
+    return out
+
+
+def counts_md(results: dict) -> str:
+    rows = ["| Model | Count stations | Daily volumes r (MATSim / MobSlim) | Daily slope | "
+            "Hourly r | Hours with GEH < 5 |", "|---|---:|---:|---:|---:|---:|"]
+    for name in MODELS:
+        c = results.get(name, {}).get("day", {}).get("counts")
+        if not c:
+            continue
+        a, b = c["matsim"], c["mobslim"]
+        rows.append(f"| {results[name]['title']} | {c['stations']} | {a['daily_r']:.2f} / {b['daily_r']:.2f} | "
+                    f"{a['daily_slope']:.2f} / {b['daily_slope']:.2f} | {a['hourly_r']:.2f} / {b['hourly_r']:.2f} | "
+                    f"{100 * a['geh_under_5']:.0f}% / {100 * b['geh_under_5']:.0f}% |")
+    return "\n".join(rows) + "\n"
 
 
 def _smooth(y) -> np.ndarray:
@@ -212,6 +282,94 @@ def model_chart(m: dict, mode: str, path: Path) -> None:
     plt.close(fig)
 
 
+def day_chart(m: dict, mode: str, path: Path) -> None:
+    """The last day: the persons' departures per hour, the cars' speed per
+    hour, and the car and pt shares per distance band; MATSim solid, MobSlim dashed."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    th = THEMES[mode]
+    day = m["day"]
+    color = th["adaptive" if day.get("variant") == "adaptive" else "mobslim"]
+    plt.rcParams.update({"font.family": "sans-serif", "font.size": 9, "svg.fonttype": "none"})
+    fig, axes = plt.subplots(1, 3, figsize=(11.5, 3.2))
+    for side, c, ls, label in (("matsim", th["matsim"], "-", "Java MATSim"),
+                               ("mobslim", color, (0, (4, 2)), "MobSlim")):
+        h = day["hourly"][side]
+        hours = np.arange(len(h["departures"])) + 0.5
+        axes[0].plot(hours, h["departures"], color=c, linestyle=ls, linewidth=1.4, label=label)
+        speed = np.array([np.nan if v is None else v for v in h["car_kmh"]], dtype=float)
+        axes[1].plot(hours, speed, color=c, linestyle=ls, linewidth=1.4)
+        bands = day["distributions"][side]["bands"]
+        x = np.arange(len(bands["trips"]))
+        for k, marker in (("car", "o"), ("pt", "s")):
+            sh = bands["share"].get(k)
+            if sh:
+                axes[2].plot(x, 100 * np.asarray(sh), color=c, linestyle=ls, marker=marker, markersize=3,
+                             linewidth=1.2)
+    edges = day["distributions"]["matsim"]["bands"]["edges"]
+    axes[2].set_xticks(np.arange(len(edges) - 1),
+                       [f"{edges[i]:g}–{edges[i + 1]:g}" if edges[i + 1] != "inf" else f"{edges[i]:g}+"
+                        for i in range(len(edges) - 1)], fontsize=7)
+    axes[0].set_title("Persons' trip departures per hour", color=th["text"], fontsize=9, loc="left")
+    axes[1].set_title("Cars' mean speed per hour [km/h]", color=th["text"], fontsize=9, loc="left")
+    axes[2].set_title("Car (●) and pt (■) share per distance band [%]", color=th["text"], fontsize=9, loc="left")
+    axes[0].set_xlabel("hour of the day", color=th["muted"], fontsize=8)
+    axes[1].set_xlabel("hour of the day", color=th["muted"], fontsize=8)
+    axes[2].set_xlabel("straight-line distance [km]", color=th["muted"], fontsize=8)
+    for ax in axes:
+        _style(ax, th)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc="upper right", ncol=2, frameon=False,
+               labelcolor=th["text"], fontsize=9)
+    fig.text(0.01, 0.995, f"{m['title']}: the last day", color=th["text"], fontsize=11, va="top",
+             fontweight="bold")
+    fig.patch.set_alpha(0)
+    fig.tight_layout(rect=(0, 0, 1, 0.9))
+    fig.savefig(path, transparent=True, bbox_inches="tight", pad_inches=0.05)
+    plt.close(fig)
+
+
+def counts_chart(results: dict, mode: str, path: Path) -> None:
+    """Daily vehicles per count station: observed (x) against MATSim and MobSlim (y)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    th = THEMES[mode]
+    models = [n for n in MODELS if results.get(n, {}).get("day", {}).get("counts")]
+    if not models:
+        return
+    plt.rcParams.update({"font.family": "sans-serif", "font.size": 9, "svg.fonttype": "none"})
+    fig, axes = plt.subplots(1, len(models), figsize=(4.2 * len(models), 3.8), squeeze=False)
+    for ax, name in zip(axes.flat, models):
+        c = results[name]["day"]["counts"]
+        color = th["adaptive" if results[name]["day"].get("variant") == "adaptive" else "mobslim"]
+        top = 1.0
+        for side, col, mk, label in (("matsim", th["matsim"], "o", "Java MATSim"),
+                                     ("mobslim", color, "^", "MobSlim")):
+            xy = np.asarray(c[side]["daily"], dtype=float)
+            top = max(top, float(xy.max()))
+            ax.scatter(xy[:, 0], xy[:, 1], s=10, marker=mk, color=col, alpha=0.6, linewidths=0,
+                       label=f"{label}: r = {c[side]['daily_r']:.2f}")
+        top *= 1.05
+        ax.plot([0, top], [0, top], color=th["muted"], linewidth=0.8, linestyle=(0, (4, 2)))
+        ax.set_xlim(0, top)
+        ax.set_ylim(0, top)
+        ax.set_title(f"{results[name]['title']}: {c['stations']} count stations", color=th["text"],
+                     fontsize=9, loc="left")
+        ax.set_xlabel("vehicles a day, counted", color=th["muted"], fontsize=8)
+        ax.set_ylabel("vehicles a day, simulated (scaled to 100%)", color=th["muted"], fontsize=8)
+        ax.legend(frameon=False, labelcolor=th["text"], fontsize=8, loc="upper left")
+        _style(ax, th)
+    fig.patch.set_alpha(0)
+    fig.tight_layout()
+    fig.savefig(path, transparent=True, bbox_inches="tight", pad_inches=0.05)
+    plt.close(fig)
+
+
 def links_chart(results: dict, mode: str, path: Path) -> None:
     """Vehicles per road link on the last day, MATSim (x) against MobSlim (y), per model."""
     import matplotlib
@@ -264,8 +422,12 @@ def main() -> None:
         (GEN / f"openmodels_{name}.md").write_text(model_md(m))
         for mode in THEMES:
             model_chart(m, mode, STATIC / f"openmodels_{name}_{mode}.svg")
+            if "hourly" in m.get("day", {}):
+                day_chart(m, mode, STATIC / f"openmodels_{name}_day_{mode}.svg")
+    (GEN / "openmodels_counts.md").write_text(counts_md(results))
     for mode in THEMES:
         links_chart(results, mode, STATIC / f"openmodels_links_{mode}.svg")
+        counts_chart(results, mode, STATIC / f"openmodels_counts_{mode}.svg")
     print(f"wrote {GEN}/openmodels_*.md and {STATIC}/openmodels_*.svg")
 
 

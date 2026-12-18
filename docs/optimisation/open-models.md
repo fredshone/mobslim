@@ -54,6 +54,23 @@ the number of vehicles on every road link.
 :alt: Vehicles per road link on the last day, MATSim against MobSlim, per model
 ```
 
+Both against reality: Open Berlin and Open Lausitz ship hourly traffic
+counts (Kelheim's run has none). Each side's vehicles entering a counted
+link, every vehicle as MATSim's counts module counts them, scaled to the
+full population:
+
+```{include} ../_generated/openmodels_counts.md
+```
+
+```{image} ../_static/showcase/openmodels_counts_light.svg
+:class: only-light
+:alt: Daily vehicles per count station, observed against MATSim and MobSlim
+```
+```{image} ../_static/showcase/openmodels_counts_dark.svg
+:class: only-dark
+:alt: Daily vehicles per count station, observed against MATSim and MobSlim
+```
+
 What it took to get here, each found by comparing iteration 0 agent by
 agent and fixed in MobSlim (none of it is tuned to these models):
 
@@ -100,6 +117,15 @@ space on the link.
 :alt: Open Berlin: score against iterations and wall-clock time, and car share
 ```
 
+```{image} ../_static/showcase/openmodels_open-berlin-1pct_day_light.svg
+:class: only-light
+:alt: Open Berlin, the last day: departures and car speed per hour, mode shares per distance band
+```
+```{image} ../_static/showcase/openmodels_open-berlin-1pct_day_dark.svg
+:class: only-dark
+:alt: Open Berlin, the last day: departures and car speed per hour, mode shares per distance band
+```
+
 ```{include} ../_generated/openmodels_open-berlin-1pct.md
 ```
 
@@ -114,6 +140,15 @@ space on the link.
 :alt: Open Kelheim: score against iterations and wall-clock time, and car share
 ```
 
+```{image} ../_static/showcase/openmodels_open-kelheim-25pct_day_light.svg
+:class: only-light
+:alt: Open Kelheim, the last day: departures and car speed per hour, mode shares per distance band
+```
+```{image} ../_static/showcase/openmodels_open-kelheim-25pct_day_dark.svg
+:class: only-dark
+:alt: Open Kelheim, the last day: departures and car speed per hour, mode shares per distance band
+```
+
 ```{include} ../_generated/openmodels_open-kelheim-25pct.md
 ```
 
@@ -126,6 +161,15 @@ space on the link.
 ```{image} ../_static/showcase/openmodels_open-lausitz-1pct_dark.svg
 :class: only-dark
 :alt: Open Lausitz: score against iterations and wall-clock time, and car share
+```
+
+```{image} ../_static/showcase/openmodels_open-lausitz-1pct_day_light.svg
+:class: only-light
+:alt: Open Lausitz, the last day: departures and car speed per hour, mode shares per distance band
+```
+```{image} ../_static/showcase/openmodels_open-lausitz-1pct_day_dark.svg
+:class: only-dark
+:alt: Open Lausitz, the last day: departures and car speed per hour, mode shares per distance band
 ```
 
 ```{include} ../_generated/openmodels_open-lausitz-1pct.md

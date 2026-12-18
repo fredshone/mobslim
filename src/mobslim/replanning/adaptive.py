@@ -177,12 +177,20 @@ class InnovationShare(ControllerListener):
         self.sets, self.policy_set = sets, name
         return self
 
+    def governed(self, n: int) -> Optional[np.ndarray]:
+        """Which of ``n`` persons the policy steers (``use_sets``), or ``None``: all."""
+        sets = getattr(self, "sets", None)
+        if sets is None:
+            return None
+        mine = sets.codes == sets.names.index(self.policy_set)
+        return mine if len(mine) == n else None
+
     def choose_groups(self, iteration: int, rng, n: int, population=None):
         """``([(manager, strategy, rows)], persons steered or None)`` for the
         :class:`~mobslim.replanning.VectorRunner`."""
         choice = np.asarray(self.choose_many(iteration, rng, n, population), dtype=np.int64)
         sets = getattr(self, "sets", None)
-        mine = None if sets is None else sets.codes == sets.names.index(self.policy_set)
+        mine = self.governed(n)
         groups = []
         for k, (_, s) in enumerate(self.base.strategies):
             rows = np.flatnonzero(choice == k) if mine is None else np.flatnonzero((choice == k) & mine)
@@ -334,13 +342,23 @@ class AdaptiveShare(InnovationShare):
         for table in (self.aged, self.placebo):
             table.start(n, k_max, scores, self.age_rate())
             table.run_again(old, s.rerun, s.new_score)
+        # gain and noise come from the same persons: those the policy steers
+        # (with use_sets; agents of other sets, e.g. freight replanning by
+        # their own strategies, re-run with swings far larger than persons',
+        # and pooling them made the noise mostly theirs: Open Lausitz 1%
+        # stopped innovating at iteration 9 on it)
+        mine = self.governed(n)
         rows, kind = self._new_plans(s)
+        if mine is not None:
+            rows = rows[mine[rows]]
         self.aged.add(rows, s.new_score[rows], s.best_before[rows], kind[rows])
         # placebos: at the churn rate, persons who re-ran their best plan (not
         # already a placebo): this score its first, the stored one the one to beat
         with np.errstate(all="ignore"):
             best = np.max(np.where(np.isnan(scores), -np.inf, scores), axis=1) if scores.shape[1] else old
         draw = np.random.default_rng([self.seed, iteration, 7]).random(n) < a
+        if mine is not None:
+            draw &= mine
         rows = np.flatnonzero(s.rerun & (old >= best) & ~self.placebo.holds(old) & draw)
         self.placebo.add(rows, s.new_score[rows], old[rows], np.zeros(len(rows), dtype=np.int16))
         t = self.kind_totals = self.aged.totals()

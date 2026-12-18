@@ -12,10 +12,11 @@ the docs build without the runs):
 * **iteration 0**, the same initial plans on both sides: each agent's
   executed score, MATSim's (``ITERS/it.0`` experienced plans) against
   MobSlim's (a one-iteration run, ``mobslim-matsim-it0``), and who got stuck;
-* **the last iteration** (MATSim's schedule on both sides, the ``matsim``
-  variant): each agent's executed score, per subpopulation; and from the
-  events, trips per mode (share, mean door-to-door time) and the daily
-  number of vehicles on each road link;
+* **the last iteration**: each agent's executed score, per subpopulation;
+  and from the events, trips per mode (share, mean door-to-door time) and
+  the daily number of vehicles on each road link, MATSim's last day against
+  MobSlim's on MATSim's schedule (the ``matsim`` variant) if it ran, else
+  the adaptive run's final day;
 * **the runs**: wall-clock time (the process, and the loop), peak memory,
   iterations.
 
@@ -124,21 +125,146 @@ def last_iteration_dir(d: Path) -> Path:
 # ------------------------------------------------------------ events
 
 def _events_summary(path: Path, cache: Path) -> dict:
-    """Trips (mode, door-to-door time) and daily vehicles per link from an
-    events file, cached as parquet next to it."""
-    trips_p, links_p = cache.with_suffix(".trips.parquet"), cache.with_suffix(".links.parquet")
-    if not (trips_p.exists() and links_p.exists()):
+    """From an events file, cached as parquet next to it: trips (mode,
+    door-to-door time), daily vehicles per road link (transit left out), the
+    traffic per link, hour and vehicle mode (:func:`_traffic`) and the
+    activities (type, start, end)."""
+    files = {k: cache.with_suffix(f".{k}.parquet") for k in ("trips", "links", "traffic", "acts")}
+    if not all(f.exists() for f in files.values()):
         sys.path.insert(0, str(ROOT))
-        from verification.events_io import read_events, transit_vehicles, trips
+        from verification.events_io import (
+            activities,
+            read_events,
+            transit_vehicles,
+            trips,
+        )
 
         ev = read_events(path)
         t = trips(ev)
         t["person"] = t["person"].astype(str)
-        t[["person", "k", "mode", "departure", "arrival"]].to_parquet(trips_p)
+        t[["person", "k", "mode", "departure", "arrival"]].to_parquet(files["trips"])
         enter = ev[ev["type"] == "entered link"]
         enter = enter[~enter["vehicle"].isin(transit_vehicles(ev))]
-        enter["link"].astype(str).value_counts().rename("vehicles").to_frame().to_parquet(links_p)
-    return {"trips": pd.read_parquet(trips_p), "links": pd.read_parquet(links_p)["vehicles"]}
+        enter["link"].astype(str).value_counts().rename("vehicles").to_frame().to_parquet(files["links"])
+        _traffic(ev, transit_vehicles(ev)).to_parquet(files["traffic"])
+        a = activities(ev)
+        a = a[~a["type"].astype(str).str.endswith(" interaction")]
+        a.assign(person=a["person"].astype(str)).to_parquet(files["acts"])
+    out = {k: pd.read_parquet(f) for k, f in files.items()}
+    out["links"] = out["links"]["vehicles"]
+    return out
+
+
+def _traffic(ev: pd.DataFrame, transit: set) -> pd.DataFrame:
+    """Per road link, hour of entry (0, 1, ...) and vehicle mode: vehicles
+    entering, those that left it (``closed``) and their seconds on it.
+    A vehicle's mode is its driver's current leg mode: the person who last
+    entered it (MATSim's ``PersonEntersVehicle``; MobSlim's vehicles are its
+    persons); transit vehicles are ``pt``."""
+    sub = ev[ev["type"].isin(("departure", "PersonEntersVehicle", "entered link", "left link",
+                              "vehicle leaves traffic"))]
+    person_mode: dict = {}
+    driver: dict = {}
+    open_: dict = {}  # vehicle -> (link, enter, mode)
+    acc: dict = {}
+    for t, typ, p, veh, link, mode in zip(sub["time"].to_numpy(), sub["type"].to_numpy(),
+                                          sub["person"].to_numpy(), sub["vehicle"].to_numpy(),
+                                          sub["link"].to_numpy(), sub["legMode"].to_numpy()):
+        if typ == "departure":
+            person_mode[p] = mode
+        elif typ == "PersonEntersVehicle":
+            if veh not in transit:
+                driver[veh] = p
+        elif typ == "entered link":
+            m = "pt" if veh in transit else person_mode.get(driver.get(veh, veh), "unknown")
+            open_[veh] = (link, t, m)
+            key = (link, int(t // 3600), m)
+            a = acc.get(key)
+            if a is None:
+                a = acc[key] = [0, 0, 0.0]
+            a[0] += 1
+        else:
+            o = open_.get(veh)
+            if o is not None and o[0] == link:
+                a = acc[(o[0], int(o[1] // 3600), o[2])]
+                a[1] += 1
+                a[2] += t - o[1]
+                del open_[veh]
+    rows = [(k[0], k[1], k[2], v[0], v[1], v[2]) for k, v in acc.items()]
+    return pd.DataFrame(rows, columns=["link", "hour", "mode", "vehicles", "closed", "seconds"]).astype(
+        {"link": str, "mode": str})
+
+
+# ------------------------------------------------------------ the model's inputs
+
+def _input_file(name: str, param: str) -> Path:
+    text = (OUT / name / "input" / "config.xml").read_text()
+    return Path(re.search(rf'name="{param}" value="([^"]+)"', text)[1])
+
+
+def link_lengths(name: str) -> pd.Series:
+    """Length [m] per link id, from the model's network (cached)."""
+    cache = OUT / name / "link_lengths.parquet"
+    if not cache.exists():
+        ids, lengths = [], []
+        with gzip.open(_input_file(name, "inputNetworkFile"), "rt") as f:
+            for line in f:
+                if "<link " in line:
+                    ids.append(re.search(r' id="([^"]+)"', line)[1])
+                    lengths.append(float(re.search(r' length="([^"]+)"', line)[1]))
+        pd.DataFrame({"link": ids, "length": lengths}).to_parquet(cache)
+    t = pd.read_parquet(cache)
+    return pd.Series(t["length"].to_numpy(), index=t["link"].to_numpy())
+
+
+def trip_beelines(name: str) -> pd.DataFrame:
+    """``person, k, km``: each trip's straight-line distance between its two
+    activities in the initial plans (cached). Strategies change modes, times
+    and routes, never places, so trip ``k`` of a person joins the same two
+    places on both sides, whatever its mode."""
+    import xml.etree.ElementTree as ET
+
+    cache = OUT / name / "trip_beelines.parquet"
+    if not cache.exists():
+        rows = []
+        with gzip.open(_input_file(name, "inputPlansFile"), "rb") as f:
+            pid, xy, in_plan = None, [], False
+            for event, el in ET.iterparse(f, events=("start", "end")):
+                if event == "start":
+                    if el.tag == "person":
+                        pid, xy = el.get("id"), []
+                    elif el.tag == "plan":
+                        in_plan = el.get("selected", "yes") == "yes" and not xy
+                    continue
+                if el.tag == "activity" and in_plan and not el.get("type", "").endswith(" interaction"):
+                    x, y = el.get("x"), el.get("y")
+                    xy.append((float(x), float(y)) if x is not None and y is not None else None)
+                elif el.tag == "plan":
+                    in_plan = False
+                elif el.tag == "person":
+                    for k in range(len(xy) - 1):
+                        a, b = xy[k], xy[k + 1]
+                        if a is not None and b is not None:
+                            rows.append((pid, k, float(np.hypot(a[0] - b[0], a[1] - b[1])) / 1000.0))
+                    el.clear()
+        pd.DataFrame(rows, columns=["person", "k", "km"]).to_parquet(cache)
+    return pd.read_parquet(cache)
+
+
+def observed_counts(ms_dir: Path) -> pd.DataFrame | None:
+    """``link, station, hour (1-24), observed``: the count stations' hourly
+    volumes, from MATSim's last ``countscompare.txt`` (only its observed
+    column: the models' ``countsScaleFactor`` of 0.01 makes its simulated
+    one 10,000 times too small at 1%). ``None`` without counts."""
+    files = sorted(ms_dir.glob("ITERS/it.*/*countscompare.txt"),
+                   key=lambda f: int(f.parent.name.split(".")[1]))
+    if not files:
+        return None
+    c = pd.read_csv(files[-1], sep="\t")
+    if c.empty:
+        return None
+    return pd.DataFrame({"link": c["Link Id"].astype(str), "station": c["Count Station Id"].astype(str),
+                         "hour": c["Hour"].astype(int), "observed": c["Count volumes"].astype(float)})
 
 
 def _trip_table(t: pd.DataFrame, persons: set | None) -> dict:
@@ -170,6 +296,95 @@ def _link_fit(a: pd.Series, b: pd.Series) -> dict:
             "busy_links": int(busy.sum()), "busy_within_20pct": round(float((rel <= 0.2).mean()), 4)
             if busy.any() else None,
             "sample": [[int(x[i]), int(y[i])] for i in pick]}
+
+
+# ------------------------------------------------------------ day metrics
+
+DISTANCE_BANDS = (0, 1, 2, 5, 10, 20, 50, np.inf)  # km, straight line
+HOURS = 30  # the day's hours shown (the models run to 30:00 or 36:00)
+
+
+def _network_totals(traffic: pd.DataFrame, lengths: pd.Series) -> dict:
+    """Per vehicle mode: vehicle-km (every link entered, its whole length),
+    vehicle-hours (time on links left) and the mean speed on them [km/h]."""
+    t = traffic.assign(length=traffic["link"].map(lengths).fillna(0.0).to_numpy())
+    t["vkm"] = t["vehicles"] * t["length"] / 1000.0
+    closed_km = t["closed"] * t["length"] / 1000.0
+    t["closed_km"] = closed_km
+    g = t.groupby("mode")[["vkm", "seconds", "closed_km"]].sum()
+    return {str(m): {"vkm": round(float(r["vkm"]), 1), "vh": round(float(r["seconds"]) / 3600.0, 1),
+                     "kmh": round(float(r["closed_km"] / (r["seconds"] / 3600.0)), 2) if r["seconds"] else None}
+            for m, r in g.iterrows()}
+
+
+def _hourly(traffic: pd.DataFrame, trips: pd.DataFrame, lengths: pd.Series, persons) -> dict:
+    """Per hour of the day: the persons' trip departures, and the cars'
+    mean speed on the links they entered that hour [km/h]."""
+    t = trips if persons is None else trips[trips["person"].isin(persons)]
+    dep = np.bincount(np.clip((t["departure"].dropna() // 3600).astype(int), 0, HOURS - 1), minlength=HOURS)
+    car = traffic[traffic["mode"] == "car"]
+    km = car["closed"] * car["link"].map(lengths).fillna(0.0).to_numpy() / 1000.0
+    by = pd.DataFrame({"hour": np.clip(car["hour"], 0, HOURS - 1), "km": km, "s": car["seconds"]}).groupby("hour").sum()
+    speed = [round(float(by.loc[h, "km"] / (by.loc[h, "s"] / 3600.0)), 2) if h in by.index and by.loc[h, "s"] > 0
+             else None for h in range(HOURS)]
+    return {"departures": dep.tolist(), "car_kmh": speed}
+
+
+def _distributions(trips: pd.DataFrame, beelines: pd.DataFrame, persons) -> dict:
+    """The persons' trips per mode: door-to-door minutes and straight-line km
+    (quantiles), and the mode shares per distance band."""
+    t = trips if persons is None else trips[trips["person"].isin(persons)]
+    t = t.merge(beelines, on=["person", "k"], how="left")
+    t["minutes"] = (t["arrival"] - t["departure"]) / 60.0
+    qs = [0.1, 0.25, 0.5, 0.75, 0.9]
+    out = {"minutes": {}, "km": {}}
+    for m, g in t.groupby("mode"):
+        mins, km = g["minutes"].dropna(), g["km"].dropna()
+        out["minutes"][str(m)] = [round(float(x), 2) for x in mins.quantile(qs)] if len(mins) else None
+        out["km"][str(m)] = [round(float(x), 3) for x in km.quantile(qs)] if len(km) else None
+    band = pd.cut(t["km"], DISTANCE_BANDS, right=False)
+    share = pd.crosstab(band, t["mode"], normalize="index").round(4)
+    out["bands"] = {"edges": [float(x) for x in DISTANCE_BANDS[:-1]] + ["inf"],
+                    "trips": [int(x) for x in band.value_counts(sort=False).to_numpy()],
+                    "share": {str(m): share[m].tolist() for m in share.columns}}
+    return out
+
+
+def _activity_durations(acts: pd.DataFrame, persons, top: int = 8) -> dict:
+    """Minutes per activity type (a type's numeric suffix, as ``work_28800``,
+    dropped), for activities with a start and an end, the most common types."""
+    a = acts if persons is None else acts[acts["person"].isin(persons)]
+    a = a.dropna(subset=["start", "end"])
+    kind = a["type"].astype(str).str.replace(r"_\d+$", "", regex=True)
+    d = pd.DataFrame({"type": kind, "minutes": (a["end"] - a["start"]) / 60.0})
+    common = d["type"].value_counts().index[:top]
+    return {str(k): {"n": int(len(g)), "mean": round(float(g["minutes"].mean()), 1),
+                     "q": [round(float(x), 1) for x in g["minutes"].quantile([0.25, 0.5, 0.75])]}
+            for k, g in d[d["type"].isin(common)].groupby("type")}
+
+
+def _counts_fit(counts: pd.DataFrame, a: pd.DataFrame, b: pd.DataFrame, sample: float) -> dict:
+    """Both runs against the count stations: every vehicle entering the
+    counted link in the hour (MATSim's ``filterModes=false``), scaled by one
+    over the sample. Hourly: correlation, slope, the share of hours with a
+    GEH under 5; daily per station: the same and a sample for the chart."""
+    def volumes(traffic):
+        v = traffic.groupby(["link", "hour"])["vehicles"].sum() / sample
+        return counts.apply(lambda r: float(v.get((r["link"], r["hour"] - 1), 0.0)), axis=1).to_numpy()
+
+    out = {"stations": int(counts["station"].nunique()), "hours": int(len(counts))}
+    obs = counts["observed"].to_numpy(float)
+    for side, traffic in (("matsim", a), ("mobslim", b)):
+        sim = volumes(traffic)
+        geh = np.sqrt(2 * (sim - obs) ** 2 / np.maximum(sim + obs, 1e-9))
+        day = pd.DataFrame({"station": counts["station"], "obs": obs, "sim": sim}).groupby("station").sum()
+        out[side] = {"hourly_r": round(float(np.corrcoef(obs, sim)[0, 1]), 4),
+                     "hourly_slope": round(float((obs * sim).sum() / (obs * obs).sum()), 4),
+                     "geh_under_5": round(float((geh < 5).mean()), 4),
+                     "daily_r": round(float(np.corrcoef(day["obs"], day["sim"])[0, 1]), 4),
+                     "daily_slope": round(float((day["obs"] * day["sim"]).sum() / (day["obs"] ** 2).sum()), 4),
+                     "daily": [[round(float(o), 1), round(float(x), 1)] for o, x in zip(day["obs"], day["sim"])]}
+    return out
 
 
 # ------------------------------------------------------------ helpers
@@ -228,7 +443,7 @@ def compare(name: str) -> dict:
     mo: dict = {}
     for v in VARIANTS:
         d = base / f"mobslim-{v}"
-        if not (d / "iterations.csv").exists():
+        if not (d / "run.json").exists():  # not run, or stopped before the end
             continue
         it = pd.read_csv(d / "iterations.csv")
         run = _json(d / "run.json") or {}
@@ -286,16 +501,33 @@ def compare(name: str) -> dict:
                                           "mobslim": round(float(g["mobslim"].mean()), 3)}
                                  for k, g in j.groupby("subpopulation")},
         }
-    # the last iteration's day, MATSim's schedule on both sides
-    mo_dir = base / "mobslim-matsim"
-    if (ms_dir / "run.json").exists() and (mo_dir / "ITERS").exists():
-        a_dir, b_dir = last_iteration_dir(ms_dir), last_iteration_dir(mo_dir)
-        a = _events_summary(_one(a_dir, "*events.xml.gz"), ms_dir / f"day-{a_dir.name}")
-        b = _events_summary(_one(b_dir, "*events.xml.gz"), mo_dir / f"day-{b_dir.name}")
+    # the last iteration's day: MATSim's against MobSlim's on MATSim's
+    # schedule if it ran, else the adaptive run's (its final day, replayed
+    # with events: see mobslim_run.final_day)
+    variant = next((v for v in VARIANTS if v in mo and (base / f"mobslim-{v}" / "final-day").exists()), None)
+    if (ms_dir / "run.json").exists() and variant is not None:
+        mo_dir = base / f"mobslim-{variant}"
+        a_dir = last_iteration_dir(ms_dir)
+        a = _events_summary(_one(a_dir, "*events.xml.gz"), ms_dir / f"day-{a_dir.name.replace('.', '')}")
+        b = _events_summary(mo_dir / "final-day" / "events.xml.gz", mo_dir / "final-day" / "day")
         persons = None if persons_sub is None else {p for p, s in persons_sub.items() if s == "person"}
-        res["day"] = {"iteration": {"matsim": a_dir.name, "mobslim": b_dir.name},
+        res["day"] = {"variant": variant,
+                      "iteration": {"matsim": a_dir.name, "mobslim": f"it.{mo[variant]['iterations'] - 1}"},
                       "matsim": _trip_table(a["trips"], persons), "mobslim": _trip_table(b["trips"], persons),
                       "links": _link_fit(a["links"], b["links"])}
+        lengths = link_lengths(name)
+        beelines = trip_beelines(name)
+        sides = {"matsim": a, "mobslim": b}
+        res["day"].update(
+            traffic={k: _network_totals(v["traffic"], lengths) for k, v in sides.items()},
+            hourly={k: _hourly(v["traffic"], v["trips"], lengths, persons) for k, v in sides.items()},
+            distributions={k: _distributions(v["trips"], beelines, persons) for k, v in sides.items()},
+            activities={k: _activity_durations(v["acts"], persons) for k, v in sides.items()},
+        )
+        counts = observed_counts(ms_dir)
+        if counts is not None:
+            res["day"]["counts"] = _counts_fit(counts, a["traffic"], b["traffic"],
+                                               MODELS[name].sample_size)
     return res
 
 
