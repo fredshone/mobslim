@@ -384,3 +384,30 @@ def test_route_batch_handles_plans_without_legs(equil):
              Plan((Activity("h", 0, end_time=1.0), Leg("car", Route([], 0.0, 0.0)), Activity("w", 0)))]
     batch = PlanBatch.from_plans(plans)
     assert route_batch(batch, ctx) is batch
+
+
+def test_a_share_policy_steers_only_its_strategy_set(equil):
+    """InnovationShare.use_sets: the policy's set innovates at its share,
+    another set by its own weights (here never), and only the policy's
+    persons are recorded for the policy to measure."""
+    from mobslim.replanning import PersonStrategyManager
+    from mobslim.replanning.adaptive import InnovationShare
+
+    scenario, _ = equil
+    pop = scored(scenario)
+    n = len(pop)
+    ctx = ReplanningContext.from_scenario(Scenario(scenario.network, pop),
+                                          TravelTimeTable.free_speed(scenario.network), 2)
+    persons = StrategyManager([(0.5, PlanStrategy(BestScoreSelector())),
+                               (0.5, PlanStrategy(RandomSelector(), [Reroute()]))], max_plans=3)
+    freight = StrategyManager([(1.0, PlanStrategy(BestScoreSelector()))], max_plans=3)
+    codes = np.arange(n) % 2  # odd persons are freight
+    sets = PersonStrategyManager([persons, freight], codes, ["person", "freight"])
+    policy = InnovationShare(persons).use_sets(sets, "person")
+    policy.share = 1.0
+    runner = VectorRunner()
+    out = runner.run(pop, policy, ctx, 3)
+    added = out.n_plans > pop.n_plans
+    assert added[codes == 0].all() and not added[codes == 1].any()
+    assert (runner.last_choice[codes == 1] == -1).all()
+    assert (runner.last_choice[codes == 0] >= 0).all()

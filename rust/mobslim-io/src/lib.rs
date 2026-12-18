@@ -31,6 +31,8 @@ use memchr::memmem;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
+mod events;
+
 create_exception!(_kernel, FallBack, PyException, "Read this file with the Python reader.");
 
 /// `Err`: fall back to the Python reader (the reason is for debugging).
@@ -1166,6 +1168,7 @@ fn read_population_columns<'py>(
 fn _kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FallBack", m.py().get_type::<FallBack>())?;
     m.add_function(wrap_pyfunction!(read_population_columns, m)?)?;
+    m.add_function(wrap_pyfunction!(events::format_events, m)?)?;
     Ok(())
 }
 

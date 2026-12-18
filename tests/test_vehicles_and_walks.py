@@ -420,3 +420,30 @@ def test_network_routed_modes_limit_routing(mobsim):
     bad = replace(base, teleported_modes={}, network_routed_modes=frozenset({"car"}))
     with pytest.raises(ValueError):
         bad.validate_modes()
+
+
+def test_a_mode_that_may_not_use_the_activitys_link_leaves_from_its_own_network(kind):
+    """As MATSim's decideOnLink: the activities are on car-only links (y=0),
+    so the bike leg goes from and to the nearest bike links (y=100), walking
+    there: it routes and simulates on the bike network alone."""
+    b = NetworkBuilder()
+    for i in range(4):
+        b.add_node(i, 100.0 * i, 0.0)
+        b.add_node(10 + i, 100.0 * i, 100.0)
+    for i in range(3):
+        b.add_link(f"{i}-{i + 1}", i, i + 1, 100.0, 10.0, 3600.0, modes=("car",))
+        b.add_link(f"{10 + i}-{11 + i}", 10 + i, 11 + i, 100.0, 10.0, 3600.0, modes=("bike",))
+    net = b.build()
+    link, node = net.link_ids.index, net.node_ids.index
+    plans = {0: Plan.builder().act("h", node(1), end_time=100.0, xy=(100.0, 20.0), link=link("0-1"))
+             .leg("bike").act("w", node(3), xy=(300.0, 20.0), link=link("2-3")).build()}
+    scenario = routed(Scenario(net, Population.from_plans(plans), simulated_modes={"car", "bike"},
+                               access_egress_mode="walk"))
+    (plan,) = [p.selected_plan for p in scenario.population]
+    (leg,) = plan.legs
+    assert [net.link_ids.id(k) for k in leg.route.links] == ["11-12", "12-13"]
+    events = simulate(scenario)
+    walks = of(events, Teleportation)
+    assert [t.mode for t in walks] == ["walk", "walk"]
+    assert [t.distance for t in walks] == pytest.approx([80.0 * 1.3, 80.0 * 1.3])
+    assert [net.link_ids.id(e.link) for e in of(events, LinkEnter)] == ["11-12", "12-13"]

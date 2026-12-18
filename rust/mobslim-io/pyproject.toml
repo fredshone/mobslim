@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "mobslim-io"
 version = "0.1.0"
-description = "Compiled file readers for mobslim (MATSim population XML)"
+description = "Compiled file readers and writers for mobslim (MATSim population XML, events XML)"
 requires-python = ">=3.12"
 dependencies = ["numpy>=2.0"]
 

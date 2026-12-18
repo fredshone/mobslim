@@ -148,16 +148,17 @@ def _hms(seconds: float) -> str:
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def activity_params(types: set[str]) -> str:
+def activity_params(types: set[str], fixed: dict = FIXED_DURATIONS) -> str:
     """Scoring parameter sets for ``types`` (stage activities excluded), as
-    ``SnzActivities.addScoringParams`` makes them."""
+    ``SnzActivities.addScoringParams`` makes them; ``fixed``: types with a
+    typical duration (s) of their own."""
     sets = []
     for t in sorted(types):
         if t.endswith(" interaction"):
             continue
         params = {"activityType": t}
-        if t in FIXED_DURATIONS:
-            params["typicalDuration"] = _hms(FIXED_DURATIONS[t])
+        if t in fixed:
+            params["typicalDuration"] = _hms(fixed[t])
         else:
             m = re.fullmatch(r"(.+)_(\d+)", t)
             if not m or m[1] not in SNZ_TIMES:
@@ -232,8 +233,11 @@ def _merge_transit_router(text: str) -> str:
 
 
 def write_config(source: Path, target: Path, sample: float, plans: Path, network: Path,
-                 files: Path, types: set[str]) -> None:
-    """Open Kelheim's config as its Java run makes it (see the module docs)."""
+                 files: Path, types: set[str], java: bool = False) -> None:
+    """Open Kelheim's config as its Java run makes it (see the module docs);
+    ``java``: also its replanning (strategies per subpopulation, the
+    annealer) and kinematic waves, as RunKelheimScenario runs them, for the
+    comparison of whole runs (``showcase/openmodels``)."""
     from mobslim.config.matsim import MatsimConfig
 
     text = source.read_text(encoding="utf-8")
@@ -242,14 +246,18 @@ def write_config(source: Path, target: Path, sample: float, plans: Path, network
     if marker not in text:
         raise ValueError("Open Kelheim config: no scoringParameters to add activity params to.")
     text = text.replace(marker, marker + "\n" + activity_params(types), 1)
-    text = _merge_transit_router(_strategies_for_persons(text))
+    text = _merge_transit_router(text if java else _strategies_for_persons(text))
     staged = target.with_name("config.source.xml")
     staged.write_text(text, encoding="utf-8")
     cfg = MatsimConfig.load(staged)
     for module in DROP_MODULES:
-        cfg.drop_module(module)
+        if not (java and module == "replanningAnnealer"):
+            cfg.drop_module(module)
     for param in DROP_QSIM:
-        cfg.drop("qsim", param)
+        if not (java and param in ("trafficDynamics", "linkDynamics")):
+            cfg.drop("qsim", param)
+    if java:
+        cfg.set("scoring", "writeExperiencedPlans", "true")
     cfg.drop("network", "laneDefinitionsFile")
     cfg.set("network", "inputNetworkFile", str(network))
     cfg.set("plans", "inputPlansFile", str(plans))
@@ -269,9 +277,10 @@ def write_config(source: Path, target: Path, sample: float, plans: Path, network
     staged.unlink()
 
 
-def prepare(out: Path, sample: str, d: Path) -> Path:
+def prepare(out: Path, sample: str, d: Path, java: bool = False) -> Path:
     """Inputs in ``d``: ``network.xml.gz`` (freight on car links) and
-    ``config.xml``; the plans are read where they were downloaded."""
+    ``config.xml`` (``java``: see :func:`write_config`); the plans are read
+    where they were downloaded."""
     files = download(out, sample)
     d.mkdir(parents=True, exist_ok=True)
     plans = files / f"plans-{sample}.xml.gz"
@@ -279,7 +288,7 @@ def prepare(out: Path, sample: str, d: Path) -> Path:
     network_with_freight(files / "network.xml.gz", network)
     cfg = d / "config.xml"
     write_config(files / "config.xml", cfg, SAMPLES[sample], plans, network, files,
-                 activity_types(plans))
+                 activity_types(plans), java)
     return cfg
 
 

@@ -423,6 +423,12 @@ class MobslimConfig:
                 problems.append(f"replanning.strategy_set: no strategy set {name!r} "
                                 f"(sets: {', '.join(sets)})")
         innovation_stops = frac is not None
+        for name, a in v["replanning"]["annealing"].items():
+            if name not in sets:
+                problems.append(f"replanning.annealing.{name}: no strategy set {name!r}")
+            for key in ("start", "end"):
+                if a[key] is not None and a[key] > 1:
+                    problems.append(f"replanning.annealing.{name}.{key}: a share in [0, 1], got {a[key]}")
         for name, strategies in sets.items():
             weights = [(s["weight"] or 0.0) for s in strategies]
             if strategies and sum(weights) <= 0:
@@ -745,15 +751,35 @@ class MobslimConfig:
     def strategies(self, attributes=None):
         """A ``StrategyManager``, or a ``PersonStrategyManager`` if persons
         use different strategy sets (needs ``attributes``)."""
-        from mobslim.replanning import PersonStrategyManager, StrategyManager
+        from mobslim.replanning import (
+            Annealing,
+            PersonStrategyManager,
+            StrategyManager,
+        )
+        from mobslim.replanning.annealing import innovation_stop
 
         r = self.values["replanning"]
         iterations = self.values["run"]["iterations"]
         frac = r["disable_innovation_after"]
-        disable_at = None if frac is None else int(frac * (iterations - 1))
-        managers = {name: StrategyManager([(s["weight"], _strategy(s)) for s in strategies],
-                                          max_plans=r["max_plans"], disable_innovation_at=disable_at)
-                    for name, strategies in r["strategy_sets"].items()}
+        # as MATSim: innovation up to int(frac * last iteration), inclusive
+        stop = None if frac is None else innovation_stop(iterations, frac)
+        disable_at = None if stop is None else stop + 1
+
+        def manager(name, strategies):
+            chosen = [(s["weight"], _strategy(s)) for s in strategies]
+            a = r["annealing"].get(name)
+            annealing = None
+            if a is not None:
+                start = a["start"]
+                if start is None:
+                    total = sum(w for w, _ in chosen)
+                    start = sum(w for w, s in chosen if s.is_innovative) / total
+                annealing = Annealing(a["type"], start, a["end"], a["half_life"], a["shape"],
+                                      innovation_stop=stop if stop is not None else 2**31 - 1)
+            return StrategyManager(chosen, max_plans=r["max_plans"], disable_innovation_at=disable_at,
+                                   annealing=annealing)
+
+        managers = {name: manager(name, strategies) for name, strategies in r["strategy_sets"].items()}
         chosen = r["strategy_set"]
         if not has_rules(chosen):
             return managers[plain(chosen)]
@@ -915,7 +941,8 @@ def _strategy(s: dict):
         return PlanStrategy(RandomSelector(), [
             SubtourModeChoice(s["modes"], s["chain_based_modes"], s["consider_car_availability"],
                               s["proba_single_trip"], availability_attribute=CAR_AVAILABILITY,
-                              behavior=s["behavior"], on_mixed=s["on_mixed"]),
+                              behavior=s["behavior"], on_mixed=s["on_mixed"],
+                              coord_distance=s["coord_distance"]),
             Reroute()])
     raise KeyError(name)  # pragma: no cover - the schema lists every name
 

@@ -132,6 +132,15 @@ def routing_groups(ctx: ReplanningContext):
     return codes.reshape(-1), weights, persons
 
 
+def _mode_ends(network, mode: str, acts) -> tuple[np.ndarray, np.ndarray]:
+    """``(links, nodes)`` where ``mode`` enters or leaves the network at the
+    activities ``acts`` (:func:`~mobslim.activity_links.mode_links`)."""
+    from mobslim.activity_links import mode_links
+
+    links = [-1 if a.link is None else a.link for a in acts]
+    return mode_links(network, mode, links, [a.node for a in acts], [a.xy(network) for a in acts])
+
+
 def _on_mode_network(modes, mode: str, origins, destinations):
     """``(origins, destinations)`` (node indices) to route ``mode`` between.
     For a network mode the mobsim teleports along its route (see
@@ -196,12 +205,12 @@ def route_plans(plans: Sequence[Plan], ctx: ReplanningContext,
             else:
                 origins = [s[1][s[2] - 1] for s in states]
                 dests = [s[1][s[2] + 1] for s in states]
-                o_nodes, d_nodes = _on_mode_network(modes, mode, [a.node for a in origins],
-                                                    [a.node for a in dests])
+                ends = [_mode_ends(modes.network, mode, acts) for acts in (origins, dests)]
+                o_nodes, d_nodes = _on_mode_network(modes, mode, ends[0][1], ends[1][1])
                 routes = route_many_to_links(
                     router, modes.network, mode,
-                    [int(v) for v in o_nodes], [a.link for a in origins],
-                    [int(v) for v in d_nodes], [a.link for a in dests],
+                    [int(v) for v in o_nodes], [None if v < 0 else int(v) for v in ends[0][0]],
+                    [int(v) for v in d_nodes], [None if v < 0 else int(v) for v in ends[1][0]],
                     [s[3] for s in states],
                     _factors(router, [s[5] for s in states], ctx.iteration),
                     modes.free_link_times(mode),
@@ -445,15 +454,31 @@ class Subtour:
     parent: Optional["Subtour"] = None
 
 
-def subtour_tree(locations: Sequence) -> list[Subtour]:
+def _same(a, b, coord_distance: float = 0.0) -> bool:
+    """Whether two locations (see :func:`_location`) are the same place: equal,
+    or (``coord_distance > 0``) coordinates at most that far apart (MATSim's
+    ``subtourModeChoice.coordDistance``)."""
+    if a == b:
+        return True
+    if coord_distance > 0 and a is not None and b is not None and _is_xy(a) and _is_xy(b):
+        return math.hypot(a[0] - b[0], a[1] - b[1]) <= coord_distance
+    return False
+
+
+def _is_xy(loc) -> bool:
+    return isinstance(loc[0], float)
+
+
+def subtour_tree(locations: Sequence, coord_distance: float = 0.0) -> list[Subtour]:
     """The subtours of a plan whose activities are at ``locations`` (one
     hashable per activity), as MATSim's ``TripStructureUtils.getSubtoursFromTrips``:
     trip ``i`` goes from ``locations[i]`` to ``locations[i + 1]``; a trip
     whose destination is the origin of an earlier trip not yet in a closed
-    subtour closes the subtour from there to it. In the order they close
-    (inner before outer); if some trips close no subtour (an open plan), the
-    open root (all trips, ``closed=False``) comes last. Each subtour's
-    ``parent`` is the first later one that encloses it."""
+    subtour (the last such; with ``coord_distance``, the last within that
+    distance: see :func:`_same`) closes the subtour from there to it. In the
+    order they close (inner before outer); if some trips close no subtour
+    (an open plan), the open root (all trips, ``closed=False``) comes last.
+    Each subtour's ``parent`` is the first later one that encloses it."""
     origins: list = []
     out: list[Subtour] = []
     n = max(len(locations) - 1, 0)
@@ -469,7 +494,7 @@ def subtour_tree(locations: Sequence) -> list[Subtour]:
         origins.append(locations[i])
         dest = locations[i + 1]
         for k in range(len(origins) - 1, -1, -1):  # lastIndexOf
-            if origins[k] is not None and origins[k] == dest:
+            if origins[k] is not None and _same(origins[k], dest, coord_distance):
                 for j in range(k, i + 1):
                     origins[j] = None  # visited inside a closed subtour: no anchor
                     in_closed[j] = True
@@ -480,21 +505,23 @@ def subtour_tree(locations: Sequence) -> list[Subtour]:
     return out
 
 
-def subtours(locations: Sequence) -> list[tuple[int, int]]:
+def subtours(locations: Sequence, coord_distance: float = 0.0) -> list[tuple[int, int]]:
     """The closed subtours of :func:`subtour_tree` as ``(first, end)``, in
     the order they close."""
-    return [(s.first, s.end) for s in subtour_tree(locations) if s.closed]
+    return [(s.first, s.end) for s in subtour_tree(locations, coord_distance) if s.closed]
 
 
 def subtour_choice_set(locations: Sequence, trip_modes: Sequence[str], modes: Sequence[str],
                        chain_based: Sequence[str], permissible: Sequence[str],
                        single_trip_modes: Optional[Sequence[str]] = None,
-                       behavior: str = "betweenAllAndFewerConstraints") -> list:
+                       behavior: str = "betweenAllAndFewerConstraints",
+                       coord_distance: float = 0.0) -> list:
     """MATSim's ``ChooseRandomLegModeForSubtour.determineChoiceSet``:
     ``[(first, end, mode)]``, each subtour that may switch with each mode it
     may switch to (see :func:`_choice_set`)."""
     return [(s.first, s.end, m) for s, m in _choice_set(
-        locations, trip_modes, modes, chain_based, permissible, single_trip_modes, behavior)[0]]
+        locations, trip_modes, modes, chain_based, permissible, single_trip_modes, behavior,
+        coord_distance=coord_distance)[0]]
 
 
 def _mixed(tree, s, trip_modes, chain_based) -> bool:
@@ -511,7 +538,7 @@ def _mixed(tree, s, trip_modes, chain_based) -> bool:
 
 
 def _choice_set(locations, trip_modes, modes, chain_based, permissible, single_trip_modes,
-                behavior, skip_mixed: bool = False):
+                behavior, skip_mixed: bool = False, coord_distance: float = 0.0):
     """``([(Subtour, mode)], subtours)``. The subtours are those of
     :func:`subtour_tree`; with ``betweenAllAndFewerConstraints``, also the
     whole plan, first and without children or parent, if no subtour covers
@@ -524,7 +551,8 @@ def _choice_set(locations, trip_modes, modes, chain_based, permissible, single_t
     any ``permissible`` mode, a chain-based one only if that vehicle is at
     the subtour's start: at the first activity's location, or where the
     last trip with that mode before the subtour ended (a one-trip subtour
-    tests ``single_trip_modes``, default ``chain_based``). Excluded:
+    tests ``single_trip_modes``, default ``chain_based``; places compare
+    with :func:`_same`). Excluded:
     ``betweenAllAndFewerConstraints``, a mode every trip of the subtour
     already uses; ``fromSpecifiedModesToSpecifiedModes``, its first trip's mode.
     """
@@ -536,7 +564,7 @@ def _choice_set(locations, trip_modes, modes, chain_based, permissible, single_t
     home = locations[0]
     known = set(modes)
     n = len(trip_modes)
-    tree = subtour_tree(locations)
+    tree = subtour_tree(locations, coord_distance)
     candidates = list(tree)
     if between and n and not any(s.first == 0 and s.end == n for s in tree):
         candidates.insert(0, Subtour(0, n, False))  # the whole plan (MATSim's unclosed root)
@@ -557,10 +585,10 @@ def _choice_set(locations, trip_modes, modes, chain_based, permissible, single_t
                 if trip_modes[t] == m:
                     vehicle = locations[t + 1]
                     break
-            if vehicle == start:
+            if _same(vehicle, start, coord_distance):
                 usable_chain.add(m)
         usable = []
-        if (_mass_conserving(locations, trip_modes, s.first, s.end, chain_based)
+        if (_mass_conserving(locations, trip_modes, s.first, s.end, chain_based, coord_distance)
                 or (between and s.parent is None)):
             usable = [m for m in permissible if m not in chain or m in usable_chain]
         if between:
@@ -571,11 +599,12 @@ def _choice_set(locations, trip_modes, modes, chain_based, permissible, single_t
     return out, tree
 
 
-def _mass_conserving(locations, trip_modes, first: int, end: int, chain_based) -> bool:
+def _mass_conserving(locations, trip_modes, first: int, end: int, chain_based,
+                     coord_distance: float = 0.0) -> bool:
     """Each chain-based mode the subtour uses leaves from where it last arrives."""
     for m in chain_based:
         used = [t for t in range(first, end) if trip_modes[t] == m]
-        if used and locations[used[0]] != locations[used[-1] + 1]:
+        if used and not _same(locations[used[0]], locations[used[-1] + 1], coord_distance):
             return False
     return True
 
@@ -614,13 +643,17 @@ class SubtourModeChoice:
                  consider_car_availability: bool = False, proba_single_trip: float = 0.0,
                  car_mode: str = "car", availability_attribute: Optional[str] = None,
                  single_trip_subtour_modes: Optional[Sequence[str]] = None,
-                 behavior: str = BETWEEN_ALL, on_mixed: str = "raise"):
+                 behavior: str = BETWEEN_ALL, on_mixed: str = "raise",
+                 coord_distance: float = 0.0):
         if behavior not in SUBTOUR_BEHAVIORS:
             raise ValueError(f"behavior must be one of {SUBTOUR_BEHAVIORS}, got {behavior!r}.")
         if on_mixed not in ("raise", "skip"):
             raise ValueError(f"on_mixed must be 'raise' or 'skip', got {on_mixed!r}.")
+        if coord_distance < 0:
+            raise ValueError("coord_distance must be >= 0.")
         self.behavior = behavior
         self.on_mixed = on_mixed
+        self.coord_distance = float(coord_distance)
         if len(modes) < 2:
             raise ValueError("SubtourModeChoice needs at least two modes.")
         if not 0 <= proba_single_trip <= 1:
@@ -660,7 +693,8 @@ class SubtourModeChoice:
             return out
         choices, tree = _choice_set(locations, trip_modes, self.modes, self.chain_based_modes,
                                     self._permissible(no_car), self.single_trip_subtour_modes,
-                                    self.behavior, self.on_mixed == "skip")
+                                    self.behavior, self.on_mixed == "skip",
+                                    self.coord_distance)
         if not choices:
             return None
         s, mode = choices[min(int(u_pick * len(choices)), len(choices) - 1)]
@@ -683,7 +717,8 @@ class SubtourModeChoice:
             return plan
         no_car = (self.consider_car_availability and ctx.attributes is not None
                   and self._availability._car_unavailable(ctx))
-        locations = [_location(a.x, a.y, a.link, a.node) for a in acts]
+        cd = self.coord_distance
+        locations = [_location(a.x, a.y, a.link, a.node, cd) for a in acts]
         new = self.new_modes(locations, [leg.mode for leg in legs], no_car,
                              rng.random(), rng.random(), rng.random())
         if new is None:
@@ -718,7 +753,8 @@ class SubtourModeChoice:
             a0, a1, l0, l1 = act_off[p], act_off[p + 1], leg_off[p], leg_off[p + 1]
             if l1 == l0:
                 continue
-            locations = [_location(xy[a][0], xy[a][1], link[a], node[a]) for a in range(a0, a1)]
+            locations = [_location(xy[a][0], xy[a][1], link[a], node[a], self.coord_distance)
+                         for a in range(a0, a1)]
             new = self.new_modes(locations, names[l0:l1], nc_l[p], *u_l[p])
             if new is not None:
                 leg_mode[l0:l1] = [code[m] for m in new]
@@ -730,11 +766,16 @@ class SubtourModeChoice:
                            clear=changed)
 
 
-def _location(x, y, link, node):
-    """An activity's location for subtours: coordinates, else link, else node."""
-    if x is not None and y is not None and x == x and y == y:
+def _location(x, y, link, node, coord_distance: float = 0.0):
+    """An activity's location for subtours, as MATSim's (without facilities):
+    its link, or with ``coord_distance > 0`` its coordinates (compared
+    within that distance, :func:`_same`); else whichever of coordinates,
+    link and node it has, in that order."""
+    has_xy = x is not None and y is not None and x == x and y == y
+    has_link = link is not None and link >= 0
+    if has_xy and (coord_distance > 0 or not has_link):
         return (float(x), float(y))
-    if link is not None and link >= 0:
+    if has_link:
         return ("link", int(link))
     return ("node", int(node))
 
@@ -874,6 +915,9 @@ def route_batch(batch: PlanBatch, ctx: ReplanningContext, persons=None,
     persons = None if persons is None else np.asarray(persons, dtype=np.int64)
     factor_persons = persons if factor_persons is None else np.asarray(factor_persons, dtype=np.int64)
     xy = batch.resolved_act_xy(net)
+    # where each leg enters and leaves the network (its mode's nearest link
+    # where it may not use the activity's)
+    leg_ol, leg_on, leg_dl, leg_dn = batch.leg_ends(net, modes.routed_network_modes)
     n_legs = np.diff(batch.leg_offsets)
     act_off, leg_off = batch.act_offsets, batch.leg_offsets
     end, dur = batch.act_end_time, batch.act_duration
@@ -905,14 +949,14 @@ def route_batch(batch: PlanBatch, ctx: ReplanningContext, persons=None,
             ks = todo[todo_modes == code]
             o, dst = a[ks], a[ks] + 1
             router = ctx.router(mode)
+            lk = legs[ks]
             if not modes.is_transit_mode(mode):
-                o_nodes, d_nodes = _on_mode_network(modes, mode, batch.act_node[o],
-                                                    batch.act_node[dst])
+                o_nodes, d_nodes = _on_mode_network(modes, mode, leg_on[lk], leg_dn[lk])
                 factors = (None if factor_persons is None
                            else router_factors(router, factor_persons[p[ks]], ctx.iteration))
                 arrays = route_many_to_links_arrays(
-                    router, net, mode, o_nodes, batch.act_link[o],
-                    d_nodes, batch.act_link[dst], t[ks], factors, modes.free_link_times(mode))
+                    router, net, mode, o_nodes, leg_ol[lk],
+                    d_nodes, leg_dl[lk], t[ks], factors, modes.free_link_times(mode))
                 if arrays is not None:
                     net_routes.append((legs[ks], *arrays))
                     t[ks] = t[ks] + arrays[2]
@@ -927,13 +971,11 @@ def route_batch(batch: PlanBatch, ctx: ReplanningContext, persons=None,
                 else:
                     routes = router.route_many_xy(*args)
             else:
-                links = batch.act_link
-                o_nodes, d_nodes = _on_mode_network(modes, mode, batch.act_node[o],
-                                                    batch.act_node[dst])
+                o_nodes, d_nodes = _on_mode_network(modes, mode, leg_on[lk], leg_dn[lk])
                 routes = route_many_to_links(
                     router, net, mode,
-                    np.asarray(o_nodes).tolist(), [None if v < 0 else v for v in links[o].tolist()],
-                    np.asarray(d_nodes).tolist(), [None if v < 0 else v for v in links[dst].tolist()],
+                    np.asarray(o_nodes).tolist(), [None if v < 0 else v for v in leg_ol[lk].tolist()],
+                    np.asarray(d_nodes).tolist(), [None if v < 0 else v for v in leg_dl[lk].tolist()],
                     t[ks].tolist(),
                     None if factor_persons is None
                     else router_factors(router, factor_persons[p[ks]], ctx.iteration),

@@ -23,6 +23,8 @@ files are described in the
   * [Examples](optimisation/examples.md): both, from Python and from a config.
   * [Performance](optimisation/performance.md): weaving on Open Berlin at 1%, in wall-clock time.
   * [Details](optimisation/details.md): what to know when using weaving.
+  * [Against MATSim](optimisation/open-models.md): Open Berlin, Kelheim and
+    Lausitz, whole runs by MATSim and by MobSlim from the same plans.
 
 * **[Scoring](scoring/index.md)**: what an agent's day is worth.
   * [Correctness](scoring/correctness.md): MobSlim's scores against MATSim's,

@@ -127,7 +127,7 @@ modules:
 | `travel_time` | travel-time bins learned between iterations | `travelTimeCalculator` |
 | `routing` | what network routes minimise (time and distance, costed from scoring, as MATSim; or time), its randomness; transit router search radii and transfers | `routing`, `swissRailRaptor` |
 | `scoring` | utilities, per mode and per activity type | `scoring` |
-| `replanning` | strategy sets, plan memory, when innovation stops | `replanning` |
+| `replanning` | strategy sets, plan memory, when innovation stops, innovation annealing | `replanning`, `replanningAnnealer` |
 | `persons` | person-level values that are not scoring (`car_availability`) | person attributes |
 
 Only what differs from the defaults needs to be written. A minimal config
@@ -198,6 +198,18 @@ replanning:
       - {name: reroute, weight: 0.1}
 ```
 
+**Innovation annealing.** A set's innovative strategies can share a weight
+that changes over the iterations (MATSim's `replanningAnnealer`, its
+`globalInnovationRate`): `linear`, `sigmoid`, `exponential`, `geometric` or
+`msa`, from `start` (default: the set's own innovative share) down to `end`,
+and nothing once innovation stops. The selectors share the rest:
+
+```yaml
+replanning:
+  annealing:
+    default: {type: sigmoid, start: 0.45, end: 0.01, half_life: 0.5, shape: 0.01}
+```
+
 **Defaults and the output config.** Every parameter has MATSim's default.
 Each default used is logged, and each run writes
 `<output_dir>/output_config.yaml`: the complete config, every default
@@ -223,11 +235,15 @@ and the files it names (paths relative to the config, as in MATSim). It
 translates the `controller`, `qsim`/`hermes`, `scoring`, `replanning`,
 `routing` and `transit` modules. Params that mobslim cannot honour are
 logged as a warning, or raise `UnsupportedConfigError` with `strict=True`.
-`MatsimConfig` loads, edits and writes a config from Python.
+Strategies per subpopulation run as one strategy set per subpopulation,
+each with its `replanningAnnealer`; as in MATSim, innovation stops after
+iteration `fractionOfIterationsToDisableInnovation x (last - first)`
+(inclusive). `MatsimConfig` loads, edits and writes a config from Python.
 
 `mobslim from-matsim` translates a MATSim config into a mobslim config.
 Subpopulation scoring sets become rules, per-subpopulation strategies
-become strategy sets, and `changeMode.ignoreCarAvailability=false` becomes
+become strategy sets (each with its subpopulation's annealer), and
+`changeMode.ignoreCarAvailability=false` becomes
 `persons.car_availability` rules. MATSim params that can't be honoured are
 listed in a comment at the top of the file.
 

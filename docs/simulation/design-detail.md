@@ -97,7 +97,11 @@ run, whatever the number of threads.
   MATSim's `routing.accessEgressType: accessEgressModeToLink`): a leg on the
   network starts with a walk from the activity's coordinates to the nearest
   point of its link. It ends with a walk from the next activity's link to
-  that activity. Both walks use the walk mode's beeline factor and speed,
+  that activity. Where the leg's mode may not use the activity's link (a
+  bike leg from an activity on a car-only road), it leaves from, or
+  arrives on, the link of its own mode's network nearest the activity
+  instead, as MATSim's `decideOnLink` on the mode's filtered network
+  (nearest node, then its nearest link), and walks there. Both walks use the walk mode's beeline factor and speed,
   rounded down to whole seconds, as MATSim's router does. Network modes
   that are teleported along their routes walk too. The events are MATSim's:
   walk, `car interaction`, the car's leg, `car interaction`, walk.
@@ -124,10 +128,14 @@ leaving car's space at the back of its link at once. With kinematic waves:
   takes another car: on a 75 m link, 18 s later. In a jam, a queue's back
   end moves up as a wave, not all at once.
 * **Inflow capacity.** A link takes cars from upstream at most at its
-  capacity from the fundamental diagram: `flow_capacity_factor * lanes /
-  effective_cell_size / (1 / 15 km/h + 1 / free speed)` cars a second,
-  about 1,540 an hour per lane at 50 km/h (MATSim's `INFLOW_FROM_FDIAG`, its
-  default; its deprecated settings are reported as unsupported). As in
+  capacity from the fundamental diagram: `lanes / effective_cell_size /
+  (1 / 15 km/h + 1 / free speed)` cars a second, about 1,540 an hour per
+  lane at 50 km/h (MATSim's `INFLOW_FROM_FDIAG`, its default; its deprecated
+  settings are reported as unsupported). As in MATSim's `QueueWithBuffer`
+  (2025.0 to the 2027 weekly builds), it is not scaled by the flow capacity
+  factor, so in a sample it binds only where a link's scaled flow capacity
+  would let more in. (Scaling it, as MobSlim did before, admitted one car
+  per 234 s per lane at 1% and left 50% more Open Berlin agents stuck.) As in
   MATSim, the allowance refills continuously up to one second's worth, a
   car enters while it is positive, and the car's PCE is then taken off: at
   0.4 cars a second, cars enter at seconds 0, 2, 5, 7, 10.

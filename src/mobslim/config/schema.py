@@ -234,6 +234,10 @@ STRATEGIES: dict[str, Section] = {
                        choices=("betweenAllAndFewerConstraints",
                                 "fromSpecifiedModesToSpecifiedModes"),
                        matsim="subtourModeChoice.behavior"),
+        coord_distance=Param("float", 0.0,
+                             "0: activities are at their links; above 0: at their coordinates, "
+                             "the same place within this distance [m]", min=0,
+                             matsim="subtourModeChoice.coordDistance"),
         on_mixed=Param("str", "raise",
                        "a picked subtour mixing a chain-based and another mode: raise (as "
                        "MATSim) or skip such subtours",
@@ -257,6 +261,22 @@ DEFAULT_STRATEGY_SET = [
     {"name": "time_allocation_mutator", "weight": 0.1},
 ]
 
+ANNEALING = Section({
+    "type": Param("str", REQUIRED, "how the innovation share changes per iteration",
+                  choices=("linear", "sigmoid", "exponential", "geometric", "msa"),
+                  matsim="replanningAnnealer.annealType"),
+    "start": Param("float", None, "the share at iteration 0", nullable=True, min=0,
+                   null_means="the set's innovative strategies' share of its weights",
+                   matsim="replanningAnnealer.startValue"),
+    "end": Param("float", 0.0001, "the share never falls below this", min=0,
+                 matsim="replanningAnnealer.endValue"),
+    "half_life": Param("float", 100.0, "iterations, or (at most 1) a fraction of the last "
+                       "innovating iteration (sigmoid, exponential)", min=0,
+                       matsim="replanningAnnealer.halfLife"),
+    "shape": Param("float", 0.9, "sigmoid steepness, geometric factor or msa exponent", min=0,
+                   matsim="replanningAnnealer.shapeFactor"),
+}, "MATSim's replanning annealer (globalInnovationRate) for one strategy set.")
+
 REPLANNING = Section({
     "max_plans": Param("int", 5, "plans kept per person", min=1, matsim="maxAgentPlanMemorySize"),
     "disable_innovation_after": Param(
@@ -265,6 +285,9 @@ REPLANNING = Section({
     "strategy_set": Param("str", "default", "the strategy set a person uses", filterable=True),
     "strategy_sets": MapOf(StrategyList(), {"default": DEFAULT_STRATEGY_SET},
                            "Named, weighted strategy lists.", key="set"),
+    "annealing": MapOf(ANNEALING, {}, "Per strategy set (by name): its innovation share per "
+                       "iteration, as MATSim's replanning annealer; sets without an entry keep "
+                       "their weights.", key="set"),
 }, "Replanning: which strategies persons use (MATSim replanning module).")
 
 

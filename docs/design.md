@@ -240,7 +240,10 @@ no handlers builds none (on grid this is ~0.2 s of a 0.4 s mobsim run).
 
 Built-in handlers: `EventLog` (in memory, with `to_dataframe()`),
 `EventsXMLWriter` (MATSim `events_v1` XML, gzip optional, for comparison
-with Java tooling), and three collectors for event-only producers:
+with Java tooling; behind the kernel mobsims, `rust/mobslim-io` writes the
+same bytes straight from the kernel's event arrays, on several threads,
+without building events: a Lausitz 1% day of 5 million events takes 3 s
+instead of 33 s), and three collectors for event-only producers:
 `TrajectoryCollector` (builds `Trajectories`), `TravelTimeCollector` and
 `ExperiencedPlanCollector`. Tests check that the QSim's directly recorded
 trajectories, and everything derived from them, agree with these

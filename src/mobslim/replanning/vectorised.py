@@ -124,15 +124,12 @@ class VectorRunner:
             return population
         it = ctx.iteration
         rng = replanning_rng(seed, it)
-        chooser = getattr(manager, "choose_many", None)
+        chooser = getattr(manager, "choose_groups", None)
+        controlled = None  # persons a policy steers (None: everyone)
         if chooser is not None:
-            # a policy that picks each person's strategy (an index into
-            # manager.base.strategies) instead of the uniform draw
-            base = manager.base
-            choice = np.asarray(chooser(it, rng, n, population), dtype=np.int64)
-            groups = [(base, s, np.flatnonzero(choice == k))
-                      for k, (_, s) in enumerate(base.strategies)]
-            groups = [g for g in groups if len(g[2])]
+            # a policy that picks each person's strategy instead of the
+            # uniform draw: [(manager, strategy, rows)]
+            groups, controlled = chooser(it, rng, n, population)
         else:
             split = manager_split(manager, n)
             if split is None:  # some other manager: the per-person path
@@ -144,6 +141,8 @@ class VectorRunner:
             u = rng.random(n)  # strategy choice
             groups = _choose(managers, codes, np.arange(n), u, lambda m: m._table(it)[0])
         self._record_choice(groups, n)
+        if controlled is not None:  # the policy measures its own persons only
+            self.last_choice[~controlled] = -1
 
         vector = [g for g in groups if _vectorisable(g[0], g[1])]
         fallback = [g for g in groups if not _vectorisable(g[0], g[1])]

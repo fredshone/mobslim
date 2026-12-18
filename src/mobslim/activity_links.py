@@ -382,3 +382,26 @@ def _unroute(batch, changed: np.ndarray, network_modes):
         leg_routed=batch.leg_routed & ~drop,
         leg_route_time=batch.leg_route_time * nan,
         leg_route_distance=batch.leg_route_distance * nan)
+
+
+def mode_links(network: Network, mode: str, links, nodes, xy) -> tuple[np.ndarray, np.ndarray]:
+    """``(links, nodes)`` where ``mode`` enters and leaves the network at
+    activities on ``links`` (``-1``: at a node; ``nodes`` their nodes, ``xy``
+    their coordinates): an activity's link if ``mode`` may use it, else the
+    link of ``mode``'s network nearest the activity (MATSim's
+    ``FacilitiesUtils.decideOnLink`` on the mode's filtered network, with
+    ``NetworkUtils.getNearestLink``: the ``"nearest_node"`` rule), whose
+    to-node is then the node. Activities at a node, without a link, keep
+    their node."""
+    links = np.array(links, dtype=np.int64)
+    nodes = np.array(nodes, dtype=np.int64)
+    if not len(links):
+        return links, nodes
+    mask = network.mode_mask(mode)
+    off = (links >= 0) & ~mask[np.maximum(links, 0)]
+    if off.any() and mask.any():
+        snapper = link_snapper(network, ActivityLinkParams(modes=(mode,), rule="nearest_node"))
+        new = snapper.snap(np.asarray(xy, dtype=np.float64).reshape(-1, 2)[off])
+        links[off] = new
+        nodes[off] = network.to_node[new]
+    return links, nodes

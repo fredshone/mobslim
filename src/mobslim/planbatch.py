@@ -158,6 +158,44 @@ class PlanBatch:
         is_net = np.array([m in network_modes for m in self.modes], dtype=bool)
         return is_net[self.leg_mode] if self.n_legs else np.zeros(0, dtype=bool)
 
+    def leg_ends(self, network, network_modes=None) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """``(origin_link, origin_node, destination_link, destination_node)``
+        per leg: where it enters and leaves the network. An activity's link
+        and node, except that a network-mode leg whose mode may not use the
+        activity's link goes from or to the nearest link of its mode's
+        network instead (:func:`~mobslim.activity_links.mode_links`, MATSim's
+        ``decideOnLink``), walking there with access/egress walks.
+        ``network_modes`` defaults to every link mode."""
+        from mobslim.activity_links import mode_links
+
+        origin_act = self.leg_origin_act()
+        ol = self.act_link[origin_act].astype(np.int64)
+        on = self.act_node[origin_act].astype(np.int64)
+        dl = self.act_link[origin_act + 1].astype(np.int64)
+        dn = self.act_node[origin_act + 1].astype(np.int64)
+        if not self.n_legs:
+            return ol, on, dl, dn
+        if network_modes is None:
+            network_modes = network.modes
+        xy = None
+        for code, mode in enumerate(self.modes):
+            if mode not in network_modes:
+                continue
+            legs = np.flatnonzero(self.leg_mode == code)
+            if not len(legs):
+                continue
+            mask = network.mode_mask(mode)
+            for links, nodes, acts in ((ol, on, origin_act), (dl, dn, origin_act + 1)):
+                lk = links[legs]
+                off = (lk >= 0) & ~mask[np.maximum(lk, 0)]
+                if not off.any():
+                    continue
+                if xy is None:
+                    xy = self.resolved_act_xy(network)
+                k = legs[off]
+                links[k], nodes[k] = mode_links(network, mode, links[k], nodes[k], xy[acts[k]])
+        return ol, on, dl, dn
+
     # -- building -----------------------------------------------------------
     @classmethod
     def from_plans(cls, plans: Sequence["Plan"], network=None) -> "PlanBatch":
@@ -195,7 +233,8 @@ class PlanBatch:
 
         A valid network route is a :class:`~mobslim.population.Route` that is
         connected, starts at the leg's origin node, ends at its destination
-        node, and only uses links that allow the leg's mode. If the
+        node (:meth:`leg_ends`: the activities' unless the leg's mode may not
+        use their links), and only uses links that allow the leg's mode. If the
         destination activity is on a link that the route must use (see
         :func:`~mobslim.routing.base.arrival_link`), the route ends with it;
         an activity's link must end at the activity's node.
@@ -226,8 +265,7 @@ class PlanBatch:
                 bad_pt |= is_pt & (np.bincount(leg[broken], minlength=self.n_legs) > 0)
         is_net = self.network_legs(network_modes)
         origin_act = self.leg_origin_act()
-        origin = self.act_node[origin_act].astype(np.int64)
-        dest = self.act_node[origin_act + 1].astype(np.int64)
+        origin_link, origin, dest_link, dest = self.leg_ends(network, network_modes)
         bad = is_net & (~self.leg_routed | self.leg_pt_route)
         bad |= bad_pt
 
@@ -274,9 +312,7 @@ class PlanBatch:
         act_link = self.act_link.astype(np.int64)
         off = (act_link >= 0) & (network.to_node[np.maximum(act_link, 0)] != self.act_node)
         bad |= is_net & (off[origin_act] | off[origin_act + 1])
-        # legs that must end by driving through the destination activity's link
-        origin_link = self.act_link[origin_act].astype(np.int64)
-        dest_link = self.act_link[origin_act + 1].astype(np.int64)
+        # legs that must end by driving through their destination link
         must = is_net & (dest_link >= 0) & (dest_link != origin_link)
         must &= ~((origin_link < 0) & (origin == dest))
         if must.any():

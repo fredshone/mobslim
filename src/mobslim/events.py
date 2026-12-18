@@ -27,6 +27,7 @@ into :meth:`EventsManager.process`; handlers receive them if ``handles`` is
 """
 
 import gzip
+import io
 from dataclasses import asdict, dataclass, fields
 from typing import ClassVar, Iterable, Optional
 
@@ -313,7 +314,8 @@ class EventsXMLWriter(EventHandler):
         self._person_ids = population.ids
         self._transit = transit
         self._vehicle_per_trip = vehicle_per_trip
-        self._file = None
+        self._raw = None  # the file
+        self._file = None  # text into it (for ``.gz``, one gzip member), between raw writes
 
     def _vehicle(self, trip: int) -> str:
         if self._transit is None:
@@ -321,14 +323,44 @@ class EventsXMLWriter(EventHandler):
         vehicle = str(self._transit.vehicle_id(trip))
         return f"{vehicle}#{trip}" if self._vehicle_per_trip else vehicle
 
+    @property
+    def compressed(self) -> bool:
+        return self.path.endswith(".gz")
+
     def _open(self):
-        opener = gzip.open if self.path.endswith(".gz") else open
-        self._file = opener(self.path, "wt", encoding="utf-8")
-        self._file.write('<?xml version="1.0" encoding="utf-8"?>\n<events version="1.0">\n')
+        self._raw = open(self.path, "wb")
+        self._text().write('<?xml version="1.0" encoding="utf-8"?>\n<events version="1.0">\n')
+
+    def _text(self):
+        if self._raw is None:
+            self._open()
+        if self._file is None:
+            # gzip level 6, as MATSim's GZIPOutputStream (Python's default, 9,
+            # takes three times as long for a 4% smaller file)
+            raw = (gzip.GzipFile(fileobj=self._raw, mode="wb", compresslevel=6)
+                   if self.compressed else self._raw)
+            self._file = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+        return self._file
+
+    def _end_text(self):
+        if self._file is not None:
+            self._file.flush()
+            raw = self._file.detach()
+            if raw is not self._raw:
+                raw.close()  # ends the gzip member; leaves the file open
+            self._file = None
+
+    def write_raw(self, data: bytes) -> None:
+        """Append ``data``: lines of events (``.gz``: as gzip members),
+        after the events handled so far (see ``mobslim_io.format_events``)."""
+        if self._raw is None:
+            self._open()
+        self._end_text()
+        self._raw.write(data)
 
     def handle(self, event: Event) -> None:
         if self._file is None:
-            self._open()
+            self._text()
         attrs = {"time": repr(float(event.time)), "type": event.matsim_type}
         if isinstance(event, PersonEvent):
             attrs["person"] = self._person_ids.id(event.person)
@@ -381,11 +413,10 @@ class EventsXMLWriter(EventHandler):
         return self._transit.schedule.stop_ids.id(stop) if self._transit is not None else stop
 
     def finish(self) -> None:
-        if self._file is None:
-            self._open()
-        self._file.write("</events>\n")
-        self._file.close()
-        self._file = None
+        self._text().write("</events>\n")
+        self._end_text()
+        self._raw.close()
+        self._raw = None
 
 
 def _xml_escape(value) -> str:

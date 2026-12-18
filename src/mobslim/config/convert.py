@@ -7,7 +7,8 @@ runs exactly as ``Controller.from_matsim_config`` would. On top of them:
   ``when: subpopulation == '<name>'`` on the parameters where it differs
   from the default set;
 * ``strategysettings`` with a ``subpopulation`` become a strategy set of
-  that name, chosen by the same rule;
+  that name, chosen by the same rule, and the ``replanningAnnealer`` the
+  ``replanning.annealing`` of the set of its subpopulation;
 * ``changeMode.ignoreCarAvailability=false`` becomes
   ``persons.car_availability`` rules on the ``carAvail`` and ``hasLicense``
   attributes (for those the population has).
@@ -28,6 +29,7 @@ from mobslim.config.matsim import (
     _hermes_params,
     _params,
     _qsim_params,
+    annealing_by_subpopulation,
     controller_params,
     deterministic_modes,
     scoring_params_by_subpopulation,
@@ -173,6 +175,16 @@ def _replanning(cfg: MatsimConfig, unsupported: list) -> tuple[dict, bool]:
         rules = [{"when": _when(n), "set": n} for n in sets if n != default]
         out["strategy_set"] = {"default": default, "rules": rules} if rules else default
         out["strategy_sets"] = sets
+    annealing = {}
+    for sub, (a, given) in annealing_by_subpopulation(cfg, None, 0, unsupported).items():
+        name = sub or "default"
+        if name not in sets:
+            unsupported.append(f"replanningAnnealer: subpopulation {name!r} has no strategies")
+            continue
+        annealing[name] = {"type": a.type, "start": a.start if given else None, "end": a.end,
+                           "half_life": a.half_life, "shape": a.shape}
+    if annealing:
+        out["annealing"] = annealing
     respects = any((s["name"] == "change_trip_mode" and not s["ignore_car_availability"])
                    or (s["name"] == "subtour_mode_choice" and s["consider_car_availability"])
                    for ss in sets.values() for s in ss)

@@ -1,3 +1,4 @@
+from mobslim.replanning.annealing import Annealing
 from mobslim.replanning.context import ReplanningContext, TransitRouterFactory
 from mobslim.replanning.modules import (
     ChangeTripMode,
@@ -31,6 +32,7 @@ from mobslim.replanning.strategy import (
 from mobslim.replanning.vectorised import VectorRunner, replanning_rng
 
 __all__ = [
+    "Annealing",
     "BestScoreSelector",
     "ChangeExpBetaSelector",
     "ChangeTripMode",

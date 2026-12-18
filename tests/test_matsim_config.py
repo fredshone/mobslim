@@ -124,16 +124,18 @@ def test_routing_network_modes():
 
 
 def test_travel_time_sources():
-    """travelTimeCalculator.separateModes/analyzedModes: one table per
-    analyzed network mode, other network modes at free flow; one shared
-    table where that is the same."""
+    """travelTimeCalculator.separateModes: one table per simulated network
+    mode, whatever analyzedModes says (MATSim 2025), network modes without
+    vehicles of their own (ride) at free flow; one shared table where that
+    is the same."""
     from mobslim.config.matsim import travel_time_sources
 
     cfg = MatsimConfig.load(EQUIL)  # car only: shared, as before
     assert travel_time_sources(cfg) == (None, [])
     cfg.set("routing", "networkModes", "car,truck,ride,freight")
+    cfg.set("qsim", "mainMode", "car,truck,freight")
     cfg.set("travelTimeCalculator", "analyzedModes", "car,truck")
-    assert travel_time_sources(cfg) == ({"car": "car", "truck": "truck"}, [])
+    assert travel_time_sources(cfg) == ({"car": "car", "freight": "freight", "truck": "truck"}, [])
     cfg.set("travelTimeCalculator", "separateModes", "false")
     assert travel_time_sources(cfg) == (None, [])
     cfg.set("travelTimeCalculator", "filterModes", "true")
@@ -232,13 +234,13 @@ def test_link_dynamics_and_access_egress_walks():
 
 
 def test_unsupported_warns_or_raises(caplog):
-    cfg = MatsimConfig.load(EQUIL).set("qsim", "trafficDynamics", "kinematicWaves")
+    cfg = MatsimConfig.load(EQUIL).set("qsim", "trafficDynamics", "withHoles")
     with pytest.raises(UnsupportedConfigError) as err:
         Controller.from_matsim_config(cfg, strict=True)
-    assert err.value.unsupported == ["qsim.trafficDynamics=kinematicWaves"]
+    assert err.value.unsupported == ["qsim.trafficDynamics=withHoles"]
     with caplog.at_level("WARNING", logger="mobslim"):
         Controller.from_matsim_config(cfg)
-    assert "qsim.trafficDynamics=kinematicWaves" in caplog.text
+    assert "qsim.trafficDynamics=withHoles" in caplog.text
 
 
 def test_overrides_replace_translated_arguments():

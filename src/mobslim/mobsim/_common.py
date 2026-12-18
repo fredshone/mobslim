@@ -110,21 +110,23 @@ def check_traffic_dynamics(sim: str, traffic_dynamics: str, kinematic_waves: boo
                          "QSim, HermesSim, PSim and DSim also run 'kinematic_waves'.")
 
 
-def kinematic_wave_parameters(net: Network, flow_capacity_factor: float,
+def kinematic_wave_parameters(net: Network,
                               effective_cell_size: float) -> tuple[np.ndarray, np.ndarray]:
     """``(hole_time, inflow_headway)`` per link, for kinematic waves.
 
     * hole time: ``length / HOLE_SPEED`` [s], how long the space a vehicle
       frees by leaving takes to reach the link's upstream end;
     * inflow headway: ``1 / inflow capacity`` [s/veh], the inflow capacity
-      from the fundamental diagram, ``flow_capacity_factor * lanes /
-      effective_cell_size / (1 / HOLE_SPEED + 1 / freespeed)`` [veh/s]
-      (MATSim's ``INFLOW_FROM_FDIAG``, its default ``inflowCapacitySetting``).
+      from the fundamental diagram, ``lanes / effective_cell_size /
+      (1 / HOLE_SPEED + 1 / freespeed)`` [veh/s] (MATSim's
+      ``INFLOW_FROM_FDIAG``, its default ``inflowCapacitySetting``). It is
+      not scaled by the flow capacity factor: MATSim's ``QueueWithBuffer``
+      does not scale it (2025.0 to 2027.0-2026w45), so in a sample it only
+      binds on links whose flow capacity would allow more.
     """
     hole_time = net.length / HOLE_SPEED
     with np.errstate(divide="ignore"):
-        inflow = flow_capacity_factor * net.lanes / effective_cell_size / (
-            1.0 / HOLE_SPEED + 1.0 / net.freespeed)
+        inflow = net.lanes / effective_cell_size / (1.0 / HOLE_SPEED + 1.0 / net.freespeed)
         return hole_time, 1.0 / inflow
 
 
@@ -259,8 +261,10 @@ class AccessEgress:
 
     A leg routed on the network (a network mode's, simulated or teleported
     along its route) starts with a walk from its activity's coordinates to
-    the nearest point of the activity's link, and ends with one from the
-    nearest point of the next activity's link to its coordinates: the
+    the nearest point of the link it leaves from, and ends with one from the
+    nearest point of the link it arrives on to the next activity's
+    coordinates (the activities' links, unless the leg's mode may not use
+    them: :meth:`~mobslim.planbatch.PlanBatch.leg_ends`): the
     beeline times the walk mode's ``beeline_distance_factor``, at its speed,
     in whole seconds rounded down (MATSim's router truncates). An activity
     without a link (at a node) is walked to from its node. The vehicle
@@ -310,8 +314,9 @@ def access_egress(scenario: Scenario, plans: PlanBatch) -> Optional[AccessEgress
     if len(legs):
         xy = plans.resolved_act_xy(net)
         origin = plans.leg_origin_act()[legs]
-        for i, act in enumerate((origin, origin + 1)):
-            d = _distance_to_link(net, xy[act], plans.act_link[act], plans.act_node[act])
+        ol, on, dl, dn = plans.leg_ends(net, scenario.modes.routed_network_modes)
+        for i, (act, link, node) in enumerate(((origin, ol, on), (origin + 1, dl, dn))):
+            d = _distance_to_link(net, xy[act], link[legs], node[legs])
             d *= params.beeline_distance_factor
             dists[i][legs] = d
             times[i][legs] = np.floor(d / params.speed + EPS)

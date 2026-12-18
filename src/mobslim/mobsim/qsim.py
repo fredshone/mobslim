@@ -279,7 +279,7 @@ class _QSimRun:
         self.kw = cfg.traffic_dynamics == "kinematic_waves"
         if self.kw:
             hole_time, inflow_headway = kinematic_wave_parameters(
-                net, cfg.flow_capacity_factor, cfg.effective_cell_size)
+                net, cfg.effective_cell_size)
             if self.whole:
                 hole_time = round_steps(hole_time, cfg.rounding).astype(float)
             for link, h, ih in zip(self.links, hole_time.tolist(), inflow_headway.tolist()):

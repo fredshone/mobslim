@@ -453,7 +453,13 @@ result.scenario.population        # final plans with scores
 ```
 
 With `output_dir` set: `output/metrics.csv` and
-`output/ITERS/it.N/events.xml.gz` (MATSim format).
+`output/ITERS/it.N/events.xml.gz` (MATSim format), every
+`write_events_interval` iterations and on the last. HermesSim, PSim and
+DSim write it with `mobslim_io.format_events` (from `--group rust`): the
+writer's lines, as concatenated gzip members (one per 524,288 events,
+compressed in parallel), which `gzip`, zlib and Java's `GZIPInputStream`
+read as one stream. `tests/test_events_xml_fast.py` checks it writes what
+the Python path writes, byte for byte.
 
 > **Parallel replanning notes.** `ProcessPoolRunner` uses the `spawn` start
 > method by default, which is portable and safe with threads. In a script,

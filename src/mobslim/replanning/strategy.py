@@ -8,8 +8,11 @@ modules (MATSim's ``PlanStrategyImpl``):
   and add the result as a new, unscored, selected plan.
 
 The :class:`StrategyManager` picks one strategy per person per iteration by
-weight, enforces the plan memory limit, and switches innovation off after a
-given iteration.
+weight, enforces the plan memory limit, switches innovation off after a
+given iteration and, with an :class:`~mobslim.replanning.annealing.Annealing`,
+gives its innovative strategies a share of the weight that changes per
+iteration (MATSim's replanning annealer). A :class:`PersonStrategyManager`
+gives persons different strategy managers (MATSim's subpopulations).
 
 Everything here is a pure function of ``(person, context, rng)``. That is what
 lets :mod:`mobslim.replanning.runners` run it serially or across processes
@@ -22,6 +25,7 @@ from random import Random
 from typing import Optional, Protocol, Sequence, runtime_checkable
 
 from mobslim.population import Person
+from mobslim.replanning.annealing import Annealing
 from mobslim.replanning.context import ReplanningContext
 from mobslim.replanning.modules import (
     PlanInnovationModule,
@@ -80,14 +84,19 @@ class StrategyManager:
     """Weighted choice of strategies plus plan-memory management.
 
     ``disable_innovation_at``: from this iteration on, innovative strategies
-    are no longer chosen (MATSim's ``fractionOfIterationsToDisableInnovation``).
-    Immutable: the choice tables are built once, not per person.
+    are no longer chosen (MATSim's ``fractionOfIterationsToDisableInnovation``:
+    its last innovating iteration plus one). ``annealing``: the innovative
+    strategies' share of the weight per iteration (each keeps its relative
+    weight among them, as the selectors among theirs); without it, the
+    weights as given. Immutable: the choice tables are built once (with
+    annealing, once per iteration), not per person.
     """
 
     strategies: Sequence[tuple[float, Strategy]]
     max_plans: int = 5
     removal_selector: PlanSelector = field(default_factory=WorstScoreSelector)
     disable_innovation_at: Optional[int] = None
+    annealing: Optional["Annealing"] = None
     # (strategies, cumulative weights) with and without innovative strategies
     _tables: dict = field(init=False, repr=False, compare=False)
 
@@ -106,6 +115,9 @@ class StrategyManager:
             cum = list(accumulate(w for w, _ in options))
             tables[innovate] = (options, [s for _, s in options], cum)
         object.__setattr__(self, "_tables", tables)
+        object.__setattr__(self, "_annealed", {})
+        if self.annealing is not None and not any(s.is_innovative for _, s in strategies):
+            raise ValueError("Annealing needs an innovative strategy.")
 
     @classmethod
     def default(cls, max_plans: int = 5, disable_innovation_at: Optional[int] = None) -> "StrategyManager":
@@ -123,9 +135,34 @@ class StrategyManager:
     def _table(self, iteration: int):
         innovate = self.disable_innovation_at is None or iteration < self.disable_innovation_at
         table = self._tables[innovate]
+        if innovate and self.annealing is not None:
+            table = self._annealed_table(iteration)
         if not table[2] or table[2][-1] <= 0:
             raise ValueError(f"No strategy with positive weight available at iteration {iteration}.")
         return table
+
+    def innovation_share(self, iteration: int) -> float:
+        """The innovative strategies' share of the weight at ``iteration``."""
+        options = self._table(iteration)[0]
+        total = sum(w for w, _ in options)
+        return sum(w for w, s in options if s.is_innovative) / total if total > 0 else 0.0
+
+    def _annealed_table(self, iteration: int):
+        cached = self._annealed.get(iteration)
+        if cached is None:
+            share = self.annealing.share(iteration)
+            innov = sum(w for w, s in self.strategies if s.is_innovative)
+            select = sum(w for w, s in self.strategies if not s.is_innovative)
+            options = []
+            for w, s in self.strategies:
+                if s.is_innovative:
+                    options.append((share * w / innov if innov > 0 else 0.0, s))
+                else:  # MATSim gives selectors a tiny weight when they have none
+                    options.append(((1 - share) * w / select if select > 0 else 1e-7, s))
+            cached = (options, [s for _, s in options], list(accumulate(w for w, _ in options)))
+            self._annealed.clear()  # one iteration at a time
+            self._annealed[iteration] = cached
+        return cached
 
     def available(self, iteration: int) -> list[tuple[float, Strategy]]:
         """``(weight, strategy)`` pairs that may be chosen at ``iteration``."""

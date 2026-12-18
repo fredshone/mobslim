@@ -101,8 +101,10 @@ def write_population_xml(population: Population, path, network: Network) -> Path
     attrs = population.attributes
     starts = np.searchsorted(person_of_plan, np.arange(len(population) + 1)).tolist()
 
-    opener = gzip.open if path.name.endswith(".gz") else open
-    with opener(path, "wt", encoding="utf-8") as f:
+    # gzip level 6, as MATSim (see EventsXMLWriter)
+    f = (gzip.open(path, "wt", compresslevel=6, encoding="utf-8") if path.name.endswith(".gz")
+         else open(path, "w", encoding="utf-8"))
+    with f:
         w = f.write
         w(_HEADER)
         w("<population>\n\n")

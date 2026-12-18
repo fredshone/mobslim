@@ -138,7 +138,12 @@ class InnovationShare(ControllerListener):
     a mask of persons who never innovate (say, freight that keeps its
     plans), set before the run. ``innovate_only``: ``(mask, names)``, persons
     who innovate only with the innovative strategies named (say, freight
-    that only reroutes, as Open Berlin's), set before the run."""
+    that only reroutes, as Open Berlin's), set before the run.
+
+    With :meth:`use_sets` (a ``PersonStrategyManager``, say MATSim's
+    subpopulations), the policy steers only the persons of one set; the
+    others are replanned by their own set's manager (its weights, annealing
+    and innovation stop), and are left out of what the policy measures."""
 
     def __init__(self, base: StrategyManager):
         strategies = list(base.strategies)
@@ -158,10 +163,40 @@ class InnovationShare(ControllerListener):
         self.phase = "innovate"
         self.select_only: Optional[np.ndarray] = None
         self.innovate_only: Optional[tuple] = None  # (mask, strategy names)
+        self.sets = None  # a PersonStrategyManager (use_sets)
+        self.policy_set: Optional[str] = None
 
     def share_at(self, iteration: int) -> float:
         """The share innovating at ``iteration``."""
         return self.share
+
+    def use_sets(self, sets, name: str) -> "InnovationShare":
+        """Steer only the persons of ``sets``' set ``name`` (see the class docs)."""
+        if name not in sets.names:
+            raise ValueError(f"no strategy set {name!r} (sets: {', '.join(sets.names)})")
+        self.sets, self.policy_set = sets, name
+        return self
+
+    def choose_groups(self, iteration: int, rng, n: int, population=None):
+        """``([(manager, strategy, rows)], persons steered or None)`` for the
+        :class:`~mobslim.replanning.VectorRunner`."""
+        choice = np.asarray(self.choose_many(iteration, rng, n, population), dtype=np.int64)
+        sets = getattr(self, "sets", None)
+        mine = None if sets is None else sets.codes == sets.names.index(self.policy_set)
+        groups = []
+        for k, (_, s) in enumerate(self.base.strategies):
+            rows = np.flatnonzero(choice == k) if mine is None else np.flatnonzero((choice == k) & mine)
+            if len(rows):
+                groups.append((self.base, s, rows))
+        if mine is not None and not mine.all():
+            from mobslim.replanning.vectorised import _choose
+
+            others = np.flatnonzero(~mine)
+            u = rng.random(len(others))
+            for m, s, rows in _choose(sets.managers, sets.codes[others], np.arange(len(others)), u,
+                                      lambda m: m._table(iteration)[0]):
+                groups.append((m, s, others[rows]))
+        return groups, mine
 
     def choose_many(self, iteration: int, rng, n: int, population=None) -> np.ndarray:
         """Each person's strategy (an index into ``base.strategies``)."""

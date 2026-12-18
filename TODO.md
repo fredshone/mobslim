@@ -34,23 +34,66 @@ its config's stuck time (3,601 s) it gridlocks on the whole-second clock
      ever matters, split it into two binaries as DSim (`mobslim_dsim` holds
      only FIFO links with queue traffic, `mobslim_dsim_variants` the rest:
      several kernels in one binary cost DSim 10-24%).
-3. **Check kinematic waves against MATSim** once there is a MATSim run of
-   our own: Berlin 1% gridlocks more at iteration 0 with them (unfinished
-   2,478 -> 3,725, mean score 68.2 -> 55.1;
-   `experiments/kinematic_waves/iteration0.py`); is the Java run the same?
-   At 1% the inflow capacity (scaled by the flow factor, as MATSim's) lets
-   one car per 234 s into a lane, below a 1,800 veh/h link's flow
-   (matsim-libs #5239); confirm against the Java version Open Berlin v6.4
-   uses (2025.0-PR3653), which may predate that change. Known differences
-   from MATSim: holes take the hole time, without MATSim's one or two steps
-   of lag; HermesSim/PSim have no buffer, so a hole starts when the car
-   leaves (DSim: where the storage is freed, MATSim's place with
-   `buffer_in_storage=False`); departures need storage (MATSim: neither).
-   `withHoles` and the deprecated inflow settings are unsupported.
+3. **Kinematic waves checked against MATSim (17 Dec)**: MATSim's
+   `QueueWithBuffer` does not scale the inflow capacity by the flow factor
+   (bytecode of 2025.0-PR3328, -PR3515, -PR3653 and 2027.0-2026w45; the
+   #5239 reading was wrong). Matched for parity (`kinematic_wave_parameters`;
+   to become an option, scaled by default: see below): Open
+   Berlin 1% iteration 0 unfinished 7.1% -> 4.8% (MATSim QSim: 1,959
+   stuck, 3.7%), score 55.1 -> 68.0 (MATSim 73.9); with MATSim's A* bound
+   (`bound_factor=1`) 71.3, 4.2%. Known differences left: holes take the
+   hole time, without MATSim's one or two steps of lag; HermesSim/PSim have
+   no buffer, so a hole starts when the car leaves (DSim: where the storage
+   is freed); departures need storage (MATSim: neither, they go from a
+   waiting list straight into the buffer). `withHoles` and the deprecated
+   inflow settings are unsupported.
+   - `insertingWaitingVehiclesBeforeDrivingVehicles=true` (all three open
+     models) is not modelled; MATSim's Lausitz iteration 0 without it scores
+     35.34 against 35.52, so it is not what separates the two.
+   - Events are written in Rust since 18 Dec (`mobslim_io.format_events`,
+     from the kernel's arrays, gzip members on 8 threads): a Lausitz 1% day
+     (5M events) 33 s -> 3 s, byte-identical. Not yet for QSim/AgentSim
+     (Python events), nor for the money events (Python, after the mobsim):
+     see Mobsims 6.
+   - **To do (after the open-models runs finish; they load `src/` per run):
+     make the inflow scaling a parameter, with `scaled` the default (the
+     user's decision, 18 Dec).** E.g. `kinematic_wave_inflow: scaled |
+     matsim`. `scaled` multiplies the fundamental-diagram inflow by the flow
+     capacity factor (MobSlim before 17 Dec), so a sample behaves like a
+     scaled-down full run; `matsim` leaves it unscaled, as MATSim, where at 1%
+     it is about 100 times too loose and in effect never binds. The 17 Dec
+     change was for parity with MATSim, not a correction: the scaled version
+     is defensible.
+     - Decide what `from_matsim_config` sets (`matsim` for parity, or the
+       default with a warning). The open-models runner
+       (`showcase/openmodels/mobslim_run.py`) must set `matsim` explicitly
+       either way, as must `experiments/adaptive_innovation` if its Kelheim
+       and Berlin runs are to stay comparable with MATSim.
+     - Reword what calls the scaling a mistake: "Fixed" above,
+       `docs/simulation/design-detail.md` (Inflow capacity),
+       `docs/optimisation/open-models.md` (the first bullet of what it took)
+       and the memory note. Say: MATSim's choice, which makes the limit
+       ineffective in samples; the showcase follows it for parity.
+     - Tests: `tests/test_kinematic_waves.py::test_parameters` for both
+       settings; the config reader and schema for the new parameter.
+     - Possibly raise it with MATSim (check what matsim-libs #5239 says
+       first).
 4. **`tests/test_transit_scenarios.py::test_siouxfalls_runs`** fails with
    60 agents stuck in network-mode transit (the same on `0c6b1fe`).
 5. **Clippy** warnings in the three kernels predate this
    (`is_multiple_of`, manual checked division, a needless range loop).
+6. **Rust events writer for every mobsim (to do, the user's request 18
+   Dec).** HermesSim, PSim and DSim write `events.xml.gz` through
+   `mobslim_io.format_events` (`hermes._write_xml`, called from
+   `_dispatch`); still Python, one event object per event:
+   - QSim and AgentSim: they build events inline, not from recorded arrays.
+     Record them as the kernels do (`ev_time`, `ev_code`, the same kinds),
+     or give them their own array output, then reuse `format_events`.
+   - The money events (pt fares, `Controller._money_events`, after the
+     mobsim): format them in Rust too (arrays of time, person, amount,
+     purpose, partner), appended as another gzip member.
+   - Keep the byte-for-byte check (`tests/test_events_xml_fast.py`) for each
+     mobsim, Python path against Rust path.
 
 ## Adaptive innovation
 
@@ -134,7 +177,8 @@ Open Kelheim v3.1.1 (TU Berlin VSP; inputs v3.0), its calibrated 25% sample
   0.944 (0.998 without the stuck-like persons); pt users' median 0.02.
   - **222 persons score as stuck** (MATSim 142; 191 before walks) and 1.2%
     of plans don't finish by 36:00. Look at why.
-  - Not modelled: `coordDistance=100` (SubtourModeChoice).
+  - `coordDistance` (SubtourModeChoice) is modelled since 17 Dec
+    (`coord_distance`; 0 compares links, as MATSim).
   - MATSim's published plan scores are MSA-averaged (and its
     `output_experienced_plans` carry them bit for bit), so no raw
     last-iteration scores are published; a one-execution reference needs
@@ -151,9 +195,28 @@ Closer to `OpenBerlinScenario` v6.4 since 15 Dec (opening times, PassingQ,
 income-dependent money utility, bike at free-flow times, walks, vehicle
 speeds, SubtourModeChoice `behavior`, network modes, travel times per mode,
 freight rerouting, MSA scores). Still different:
-`insertingWaitingVehiclesBeforeDrivingVehicles`; the annealer. Not yet done:
-an iteration-0 check against MATSim's stored scores (needs the calibrated
-output plans).
+`insertingWaitingVehiclesBeforeDrivingVehicles` (see Mobsims 3). The
+annealer and the strategies per subpopulation are supported since 17 Dec.
+Checked at iteration 0 against our own MATSim run (initial plans):
+71.3 against 73.9 (see `docs/optimisation/open-models.md`).
+
+## Open models showcase (17 Dec)
+
+MATSim's own runners (Berlin v6.4 1%, Kelheim v3.1.1 25%, Lausitz v2024.2 1%,
+initial plans, each model's own config and Java code) against MobSlim's
+HermesSim without weaving, on MATSim's schedule and with adaptive
+innovation: `showcase/openmodels/`, page `docs/optimisation/open-models.md`.
+Java runners and jars in `~/projects/matsim-scenarios/<repo>-<tag>`.
+
+- Runs: `showcase/output/openmodels/matsim-chain.out`, then
+  `mobslim-chain.out` (queued behind the MATSim chain, so wall clocks are
+  clean). Then `python -m showcase openmodels-compare`.
+- Iteration 0 (same plans): Berlin 71.3 / MATSim 73.9, Kelheim 72.7 / 71.2,
+  Lausitz 32.7 / 35.5. Lausitz had been +7 because MobSlim's exact routes
+  avoided the minor roads MATSim's inexact A* loads (fixed with
+  `bound_factor=1` in the runner).
+- The MATSim Lausitz run's iterations 60-100 were slowed by other work
+  (16 s -> up to 52 s an iteration); compare flags such iterations.
 
 ## Notes
 

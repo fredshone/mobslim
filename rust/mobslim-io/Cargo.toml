@@ -2,7 +2,7 @@
 name = "mobslim-io"
 version = "0.1.0"
 edition = "2021"
-description = "Compiled file readers for mobslim (MATSim population XML)"
+description = "Compiled file readers and writers for mobslim (MATSim population XML, events XML)"
 publish = false
 
 [lib]

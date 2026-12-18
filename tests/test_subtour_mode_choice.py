@@ -379,7 +379,8 @@ def test_mobslim_config_strategy():
 
     s = _strategy({"name": "subtour_mode_choice", "weight": 0.1, "modes": ["car", "pt"],
                    "chain_based_modes": ["car"], "consider_car_availability": True,
-                   "proba_single_trip": 0.0, "behavior": FROM_SPECIFIED, "on_mixed": "skip"})
+                   "proba_single_trip": 0.0, "behavior": FROM_SPECIFIED, "on_mixed": "skip",
+                   "coord_distance": 0.0})
     assert isinstance(s.modules[0], SubtourModeChoice)
     assert (s.modules[0].behavior, s.modules[0].on_mixed) == (FROM_SPECIFIED, "skip")
 
@@ -397,3 +398,42 @@ replanning:
 """))
     smc = cfg.strategies().strategies[1][1].modules[0]
     assert (smc.behavior, smc.on_mixed) == (BETWEEN_ALL, "raise")
+
+
+# ------------------------------------------------------------ coordDistance
+
+def test_locations_are_links_unless_a_coord_distance_is_given():
+    """As MATSim (without facilities): coordDistance 0 compares links, above
+    0 coordinates; whichever an activity has otherwise."""
+    from mobslim.replanning.modules import _location
+
+    assert _location(1.0, 2.0, 7, 3) == ("link", 7)
+    assert _location(1.0, 2.0, 7, 3, coord_distance=100.0) == (1.0, 2.0)
+    assert _location(1.0, 2.0, -1, 3) == (1.0, 2.0)
+    assert _location(float("nan"), float("nan"), -1, 3, coord_distance=100.0) == ("node", 3)
+
+
+def test_a_coord_distance_closes_subtours_at_nearby_places():
+    """Home at (0, 0), work, then back to (60, 0): one subtour within 100 m
+    (MATSim's getSubtours(plan, coordDistance)), an open plan without."""
+    xy = [(0.0, 0.0), (5000.0, 0.0), (60.0, 0.0)]
+    assert subtours(xy) == []
+    assert subtours(xy, coord_distance=100.0) == [(0, 2)]
+    assert subtours(xy, coord_distance=50.0) == []
+    # the vehicle is home again within the distance: the car may be used
+    choices = subtour_choice_set(xy, ["pt", "pt"], MODES, ["car"], MODES,
+                                 behavior=FROM_SPECIFIED, coord_distance=100.0)
+    assert (0, 2, "car") in choices
+
+
+def test_matsim_coord_distance_is_read(tmp_path):
+    from mobslim.config.matsim import subtour_mode_choice
+
+    path = tmp_path / "config.xml"
+    path.write_text("""<?xml version="1.0" ?>
+<config><module name="subtourModeChoice">
+<param name="modes" value="car,pt"/><param name="coordDistance" value="100"/>
+</module></config>""")
+    assert subtour_mode_choice(MatsimConfig.load(path))["coord_distance"] == 100.0
+    path.write_text('<?xml version="1.0" ?><config></config>')
+    assert subtour_mode_choice(MatsimConfig.load(path))["coord_distance"] == 0.0

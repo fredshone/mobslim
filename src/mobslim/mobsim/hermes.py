@@ -61,6 +61,7 @@ second, so passengers arriving in that second still board.
 
 import heapq
 import math
+import os
 from collections import deque
 from dataclasses import dataclass
 from typing import Optional
@@ -72,6 +73,7 @@ from mobslim.events import (
     ActivityStart,
     AgentWaitingForPt,
     EventsManager,
+    EventsXMLWriter,
     LinkEnter,
     LinkLeave,
     PersonArrival,
@@ -374,7 +376,7 @@ def kernel_inputs(scenario: Scenario, plans: PlanBatch, cfg: HermesSimParams,
     kw = dynamics == "kinematic_waves"
     if kw:
         hole_time, inflow_headway = kinematic_wave_parameters(
-            net, cfg.flow_capacity_factor, cfg.effective_cell_size)
+            net, cfg.effective_cell_size)
         hole_steps = round_steps(hole_time, rounding)
     else:
         hole_steps, inflow_headway = np.zeros(0, np.int64), np.zeros(0)
@@ -507,6 +509,16 @@ def _dispatch(events: EventsManager, scenario: Scenario, plans: PlanBatch,
     the stuck events (persons still unfinished when the run ended). A leg's
     walks to and from the network become MATSim's events (see
     :func:`_walk_events`)."""
+    written = _write_xml(events, scenario, plans, legs, ev_time, ev_code, stuck, stuck_leg,
+                         stuck_link, last_time)
+
+    def handlers_for(event_type):
+        fns = events.handlers_for(event_type)
+        return [fn for fn in fns if getattr(fn, "__self__", None) not in written] if written else fns
+
+    fns = {kind: handlers_for(t) for t, kind in EVENT_KIND.items()}
+    if not any(fns.values()):  # the writers had them all
+        return
     act_types = [plans.act_types[c] for c in plans.act_type.tolist()]
     nodes = plans.act_node.tolist()
     modes = [plans.modes[c] for c in plans.leg_mode.tolist()]
@@ -514,10 +526,8 @@ def _dispatch(events: EventsManager, scenario: Scenario, plans: PlanBatch,
     walks = None
     ae = legs.access_egress
     if ae is not None:
-        h = events.handlers_for
         walks = (ae.walks.tolist(), ae.mode, ae.access_distance.tolist(),
-                 ae.egress_distance.tolist(), tuple(h(t) for t in _TRIP_EVENTS))
-    fns = {kind: events.handlers_for(t) for t, kind in EVENT_KIND.items()}
+                 ae.egress_distance.tolist(), tuple(handlers_for(t) for t in _TRIP_EVENTS))
     transit = None
     if scenario.transit is not None:
         s = scenario.transit.schedule
@@ -548,6 +558,71 @@ def _dispatch(events: EventsManager, scenario: Scenario, plans: PlanBatch,
 
 
 _DISPATCH_CHUNK = 1 << 16
+
+
+def _write_xml(events: EventsManager, scenario: Scenario, plans: PlanBatch, legs: KernelLegs,
+               ev_time, ev_code, stuck, stuck_leg, stuck_link, last_time) -> list:
+    """Write the recorded events straight into each :class:`EventsXMLWriter`
+    (exactly that class) with ``mobslim_io.format_events``: the same lines
+    as :func:`_dispatch` and the writer, formatted and gzipped on several
+    threads. Returns the writers it wrote (the rest get Python events);
+    none without ``mobslim_io``, or if it falls back."""
+    writers = [h for h in events.handlers if type(h) is EventsXMLWriter]
+    if not writers or not _EVENTS_FAST:
+        return []
+    try:
+        from mobslim_io import FallBack, format_events
+    except ImportError:  # pragma: no cover - depends on the build
+        return []
+    net = scenario.network
+    i8, f8 = np.int64, np.float64
+    arrays = dict(
+        ev_time=np.ascontiguousarray(ev_time, dtype=f8),
+        ev_code=np.ascontiguousarray(ev_code, dtype=i8),
+        links=[str(x) for x in net.link_ids], nodes=[str(x) for x in net.node_ids],
+        act_node=plans.act_node.astype(i8), act_type=plans.act_type.astype(i8),
+        act_types=[str(x) for x in plans.act_types],
+        leg_mode=plans.leg_mode.astype(i8), modes=[str(x) for x in plans.modes],
+        distance=np.ascontiguousarray(legs.tele_distance, dtype=f8),
+        stuck_person=np.flatnonzero(stuck).astype(i8),
+        stuck_leg=np.asarray(stuck_leg, dtype=i8), stuck_link=np.asarray(stuck_link, dtype=i8),
+        last_time=float(last_time),
+    )
+    ae = legs.access_egress
+    if ae is not None:
+        arrays.update(walk_mode=str(ae.mode), walked=np.asarray(ae.walks, dtype=np.uint8),
+                      access_distance=np.ascontiguousarray(ae.access_distance, dtype=f8),
+                      egress_distance=np.ascontiguousarray(ae.egress_distance, dtype=f8))
+    done = []
+    for w in writers:
+        kw = dict(arrays, persons=[str(x) for x in w._person_ids])
+        transit = w._transit
+        if scenario.transit is not None:
+            if transit is None:
+                continue  # transit events without the writer's transit: Python's
+            s = transit.schedule
+            vehicle_ids = [str(x) for x in s.vehicle_ids]
+            vehicles = [vehicle_ids[v] for v in s.dep_vehicle.tolist()]
+            if w._vehicle_per_trip:
+                vehicles = [f"{v}#{trip}" for trip, v in enumerate(vehicles)]
+            line, route, dep = (zip(*s.dep_ids) if len(s.dep_ids) else ((), (), ()))
+            kw.update(vehicles=vehicles, lines=[str(x) for x in line],
+                      routes=[str(x) for x in route], departures=[str(x) for x in dep],
+                      stops=[str(x) for x in s.stop_ids],
+                      rs_stop=s.rs_stop.astype(i8), dep_time=s.dep_time.astype(f8),
+                      rs_arrival=s.rs_arrival.astype(f8), rs_departure=s.rs_departure.astype(f8))
+        try:
+            data = format_events(**kw, level=6 if w.compressed else 0, threads=_EVENTS_THREADS)
+        except FallBack:
+            continue
+        w.write_raw(data)
+        done.append(w)
+    return done
+
+
+# the compiled events writer (tests turn it off to compare with Python's)
+_EVENTS_FAST = True
+_EVENTS_THREADS = min(8, os.cpu_count() or 1)
 
 
 def _dispatch_chunk(fns, act_types, nodes, modes, dist, persons, links, times, transit,

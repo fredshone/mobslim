@@ -107,16 +107,17 @@ def test_inflow_rule_takes_vehicles_at_matsims_seconds():
 
 def test_parameters():
     """Hole time: length at 15 km/h; inflow capacity from the fundamental
-    diagram; storage at least the flow over free-speed and hole times."""
+    diagram, unscaled; storage at least the flow over free-speed and hole times."""
     b = NetworkBuilder()
     for i in range(3):
         b.add_node(i, 100.0 * i, 0.0)
     b.add_link(0, 0, 1, 75.0, 10.0, 3600.0, 2.0)
     b.add_link(1, 1, 2, 7.5, 10.0, 7200.0, 1.0)
     net = b.build()
-    hole, inflow_headway = kinematic_wave_parameters(net, 0.5, 7.5)
+    hole, inflow_headway = kinematic_wave_parameters(net, 7.5)
     np.testing.assert_allclose(hole, [18.0, 1.8])
-    r = 0.5 * np.array([2.0, 1.0]) / 7.5 / (1 / HOLE_SPEED + 1 / 10.0)
+    # not scaled by the flow capacity factor (as MATSim's QueueWithBuffer)
+    r = np.array([2.0, 1.0]) / 7.5 / (1 / HOLE_SPEED + 1 / 10.0)
     np.testing.assert_allclose(inflow_headway, 1 / r)
     _, _, queue = link_parameters(net, 0.5, 1.0, 7.5)
     _, _, waves = link_parameters(net, 0.5, 1.0, 7.5, "kinematic_waves")

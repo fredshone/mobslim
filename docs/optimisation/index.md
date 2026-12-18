@@ -11,6 +11,9 @@ iteration so more of the population innovates each iteration.
 * **[Adaptive innovation](adaptive.md)**: replanning that sets its own
   innovation share and decides when to stop, on Open Kelheim at 25%, a multimodal
   grid with and without congestion, and Open Berlin at 1%.
+* **[Against MATSim](open-models.md)**: Open Berlin, Kelheim and Lausitz, each
+  run by MATSim's own Java runner and by MobSlim from the same initial plans:
+  scores, trips, road volumes, wall-clock time and memory.
 
 ```{toctree}
 :hidden:
@@ -20,4 +23,5 @@ examples
 performance
 details
 adaptive
+open-models
 ```

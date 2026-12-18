@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -135,6 +136,10 @@ _QSIM_DEFAULTS = {
     "snapshotperiod": None,  # output only
     "mainMode": None,  # translated (read_scenario: Scenario.simulated_modes)
     "vehiclesSource": None,  # translated (mode_pce)
+    # what MATSim does for a person without a vehicle for a mode (fail if
+    # false, else use the person's id); mobslim has no vehicle ids, and
+    # PrepareForSim gives everyone one per mode anyway
+    "usePersonIdForMissingVehicleId": None,
 }
 
 
@@ -400,8 +405,21 @@ def set_scoring_param(cfg: MatsimConfig, set_type: str, key: str, value) -> Mats
 # -------------------------------------------------------------- replanning
 
 
-def strategy_manager(cfg: MatsimConfig):
+def strategy_manager(cfg: MatsimConfig, subpopulations=None, extra=()):
     """``replanning`` module -> (mobslim ``StrategyManager``, unsupported).
+
+    Strategy settings with a ``subpopulation`` (MATSim's subpopulations) need
+    ``subpopulations``, each person's ``subpopulation`` attribute (None or ""
+    for none): the result is then a ``PersonStrategyManager`` with one set per
+    subpopulation, persons without one using the settings without one, as in
+    MATSim. Without ``subpopulations`` such settings are left out (and
+    reported unsupported). ``extra``: more strategy settings, as dicts of the
+    config's param names (``strategyName``, ``weight``, ``subpopulation``,
+    ...), for those a run adds in code (Open Berlin's ``OpenBerlinScenario``).
+
+    The ``replanningAnnealer`` module (parameter ``globalInnovationRate``)
+    anneals the innovation share of its subpopulation's set
+    (:class:`~mobslim.replanning.annealing.Annealing`).
 
     As MATSim builds them: selectors choose among a person's plans;
     innovative strategies copy a random plan (``RandomSelector``) and
@@ -457,15 +475,15 @@ def strategy_manager(cfg: MatsimConfig):
         "ChangeLegMode": lambda: innovate(ChangeTripMode(modes, ignore_car)),
         "SubtourModeChoice": lambda: innovate(SubtourModeChoice(**smc)),
     }
-    chosen = []
+    chosen: dict = {}  # subpopulation (None: none) -> [(weight, strategy)]
     disable_after = set()
-    for ps in (module.findall("parameterset") if module is not None else ()):
-        if ps.get("type") != "strategysettings":
-            continue
-        p = _params(ps)
+    settings = [_params(ps) for ps in (module.findall("parameterset") if module is not None else ())
+                if ps.get("type") == "strategysettings"]
+    for p in [*settings, *({k: str(v) for k, v in e.items()} for e in extra)]:
         name, weight = p.get("strategyName"), float(p.get("weight", "0"))
-        if p.get("subpopulation"):
-            unsupported.append(f"replanning: strategy {name} for subpopulation {p['subpopulation']}")
+        sub = p.get("subpopulation") or None
+        if sub is not None and subpopulations is None:
+            unsupported.append(f"replanning: strategy {name} for subpopulation {sub}")
             continue
         if name not in builders:
             unsupported.append(f"replanning: strategy {name}")
@@ -477,7 +495,7 @@ def strategy_manager(cfg: MatsimConfig):
                 disable_after.add(int(after))
             else:
                 unsupported.append(f"replanning: {name}.disableAfterIteration")
-        chosen.append((weight, strategy))
+        chosen.setdefault(sub, []).append((weight, strategy))
     if cfg.get("timeAllocationMutator", "mutationAffectsDuration", "true") != "true":
         unsupported.append("timeAllocationMutator.mutationAffectsDuration=false")
     step = cfg.get("timeAllocationMutator", "mutationRangeStep")
@@ -492,7 +510,9 @@ def strategy_manager(cfg: MatsimConfig):
     frac = top.get("fractionOfIterationsToDisableInnovation")
     disable_at = None
     if frac not in (None, "", "Infinity"):
-        disable_at = first + int(float(frac) * (last - first))
+        # MATSim innovates up to this iteration, inclusive (its
+        # globalInnovationDisableAfter), and switches innovation off from the next
+        disable_at = first + int(float(frac) * (last - first)) + 1
     # every innovative strategy off after the same iteration: innovation off
     # from the next one (MATSim's disableAfterIteration is inclusive)
     if len(disable_after) == 1:
@@ -507,14 +527,85 @@ def strategy_manager(cfg: MatsimConfig):
     if memory == 0:
         unsupported.append("replanning.maxAgentPlanMemorySize=0 (unlimited); using 1000")
         memory = 1000
-    return StrategyManager(chosen, max_plans=memory, disable_innovation_at=disable_at), unsupported
+    annealing = annealing_by_subpopulation(cfg, disable_at, first, unsupported)
+
+    def manager(sub):
+        strategies = chosen.get(sub)
+        if not strategies:
+            raise ValueError(f"replanning: no strategies for subpopulation {sub!r} "
+                             "(MATSim needs strategies for every subpopulation in the plans)")
+        a, given = annealing.get(sub, (None, True))
+        if a is not None and not given:  # MATSim starts at the configured share
+            total = sum(w for w, _ in strategies)
+            a = replace(a, start=sum(w for w, s in strategies if s.is_innovative) / total)
+        return StrategyManager(strategies, max_plans=memory, disable_innovation_at=disable_at,
+                               annealing=a)
+
+    for sub in annealing:
+        if sub not in chosen:
+            unsupported.append(f"replanningAnnealer: subpopulation {sub!r} has no strategies")
+    if subpopulations is None or set(chosen) <= {None}:
+        if None not in chosen:
+            raise ValueError("replanning: no strategies without a subpopulation")
+        return manager(None), unsupported
+    import numpy as np
+
+    from mobslim.replanning import PersonStrategyManager
+
+    subs = [None if v in (None, "") else str(v) for v in np.asarray(subpopulations, dtype=object).tolist()]
+    names = list(dict.fromkeys(subs))
+    index = {n: i for i, n in enumerate(names)}
+    codes = np.array([index[v] for v in subs], dtype=np.int32)
+    return (PersonStrategyManager([manager(n) for n in names], codes,
+                                  [n if n is not None else "" for n in names]), unsupported)
+
+
+ANNEAL_TYPES = {"linear": "linear", "sigmoid": "sigmoid", "exponential": "exponential",
+                "geometric": "geometric", "msa": "msa"}
+
+
+def annealing_by_subpopulation(cfg: MatsimConfig, disable_at, first: int, unsupported: list) -> dict:
+    """``replanningAnnealer`` -> ``{subpopulation (None: none): (Annealing,
+    start given)}``; without a ``startValue`` MATSim starts at the strategy
+    set's own innovation share (see :func:`strategy_manager`)."""
+    from mobslim.replanning.annealing import Annealing
+
+    module = cfg._module("replanningAnnealer")
+    if module is None or _params(module).get("activateAnnealingModule", "false").lower() != "true":
+        return {}
+    # MATSim's innovation stop: the last innovating iteration (no stop: Integer.MAX_VALUE)
+    stop = (disable_at - 1 - first) if disable_at is not None else 2**31 - 1
+    out = {}
+    for ps in module.findall("parameterset"):
+        if ps.get("type") != "AnnealingVariable":
+            continue
+        p = _params(ps)
+        kind = p.get("annealType", "disabled")
+        if kind == "disabled":
+            continue
+        param = p.get("annealParameter", "globalInnovationRate")
+        if param != "globalInnovationRate":
+            unsupported.append(f"replanningAnnealer: annealParameter {param}")
+            continue
+        if kind not in ANNEAL_TYPES:
+            unsupported.append(f"replanningAnnealer: annealType {kind}")
+            continue
+        start = p.get("startValue")
+        a = Annealing(ANNEAL_TYPES[kind], start=0.0, end=float(p.get("endValue", "0.0001")),
+                      half_life=float(p.get("halfLife", "100.0")),
+                      shape=float(p.get("shapeFactor", "0.9")), innovation_stop=max(stop, 1))
+        sub = p.get("subpopulation") or None
+        given = start not in (None, "", "null")
+        out[sub] = (replace(a, start=float(start)) if given else a, given)
+    return out
 
 
 def subtour_mode_choice(cfg: MatsimConfig) -> dict:
     """``subtourModeChoice`` module -> ``SubtourModeChoice`` keyword
     arguments (MATSim's defaults where the config is silent, including
-    ``behavior=fromSpecifiedModesToSpecifiedModes``; ``coordDistance`` is
-    ignored: locations are coordinates, else links)."""
+    ``behavior=fromSpecifiedModesToSpecifiedModes`` and ``coordDistance=0``:
+    activities are at their links; above 0, at their coordinates, the same
+    place within that distance)."""
     def strlist(v):
         return [m.strip() for m in v.split(",") if m.strip()]
 
@@ -526,6 +617,7 @@ def subtour_mode_choice(cfg: MatsimConfig) -> dict:
         proba_single_trip=float(cfg.get("subtourModeChoice", "probaForRandomSingleTripMode",
                                         "0") or 0),
         behavior=cfg.get("subtourModeChoice", "behavior") or "fromSpecifiedModesToSpecifiedModes",
+        coord_distance=float(cfg.get("subtourModeChoice", "coordDistance", "0") or 0),
     )
 
 
@@ -694,10 +786,13 @@ def network_modes(cfg: MatsimConfig) -> frozenset:
 def travel_time_sources(cfg: MatsimConfig):
     """``travelTimeCalculator`` -> (``Scenario.travel_time_sources``,
     unsupported). ``separateModes`` (the default): each of
-    ``routing.networkModes`` in ``analyzedModes`` (default ``car``) learns
-    from its own vehicles, and the other network modes route at free flow
-    (MATSim binds them to ``FreeSpeedTravelTime``; runs that bind them to
-    another mode's times add that, e.g. ``{"ride": "car"}``). ``None`` (one
+    ``routing.networkModes`` learns from its own vehicles (MATSim 2025's
+    ``TravelTimeCalculatorModule`` binds one calculator per network mode,
+    filtered to that mode, whatever ``analyzedModes`` says; older MATSim
+    looped over ``analyzedModes``), so a network mode without vehicles of
+    its own (``ride``, routed on the network but teleported) routes at free
+    flow; runs that bind it to another mode's times add that, e.g.
+    ``{"ride": "car"}``. ``None`` (one
     table from all vehicles, mobslim's faster default) where that is the
     same: ``separateModes=false``, or a single analyzed mode that is the
     only network mode and the only simulated one."""
@@ -706,9 +801,8 @@ def travel_time_sources(cfg: MatsimConfig):
         unsupported.append("travelTimeCalculator.filterModes=true")
     if cfg.get("travelTimeCalculator", "separateModes", "true") == "false":
         return None, unsupported
-    analyzed = _modes_param(cfg, "travelTimeCalculator", "analyzedModes", "car")
     routed = network_modes(cfg)
-    sources = {m: m for m in sorted(routed & analyzed)}
+    sources = {m: m for m in sorted(routed & simulated_modes(cfg))}
     if set(sources) == routed and len(sources) == 1 and simulated_modes(cfg) <= routed:
         return None, unsupported
     return sources, unsupported
@@ -886,7 +980,9 @@ def controller_kwargs(cfg: MatsimConfig) -> tuple[dict, list[str]]:
     scenario, u_scenario = read_scenario(cfg)
     sim, u_mobsim = mobsim(cfg)
     params, by_subpop, u_scoring = scoring_params_by_subpopulation(cfg)
-    manager, u_replanning = strategy_manager(cfg)
+    attrs = scenario.population.attributes
+    subpops = attrs.column("subpopulation") if "subpopulation" in attrs else None
+    manager, u_replanning = strategy_manager(cfg, subpopulations=subpops)
     scenario = with_initial_end_times(scenario, cfg.input_path("plans", "inputPlansFile"), manager)
     loop, u_controller = controller_params(cfg)
     scorer = CharyparNagelScorer(params, subpopulations=by_subpop)

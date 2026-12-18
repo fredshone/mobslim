@@ -180,9 +180,23 @@ def activity_params(types: set[str]) -> str:
     return "\n".join(sets)
 
 
+# OpenBerlinScenario's replanning (v6.4), as config strategy settings: every
+# subpopulation ChangeExpBeta 1 and ReRoute 0.15, persons also
+# TimeAllocationMutator and SubtourModeChoice 0.15
+JAVA_SUBPOPULATIONS = ("person", "freight", "goodsTraffic", "commercialPersonTraffic",
+                       "commercialPersonTraffic_service")
+JAVA_STRATEGIES = tuple((sub, name, w) for sub in JAVA_SUBPOPULATIONS
+                        for name, w in (("ChangeExpBeta", 1.0), ("ReRoute", 0.15))) + (
+    ("person", "TimeAllocationMutator", 0.15), ("person", "SubtourModeChoice", 0.15))
+
+
 def write_config(source: Path, target: Path, sample: float, plans: Path, files: Path,
-                 types: set[str]) -> None:
-    """Open Berlin's config made runnable by plain MATSim (see the module docs)."""
+                 types: set[str], java: bool = False) -> None:
+    """Open Berlin's config made runnable by plain MATSim (see the module
+    docs), or (``java``) as OpenBerlinScenario runs it, for the comparison
+    of whole runs (``showcase/openmodels``): its strategies per
+    subpopulation and its replanning annealer, kinematic waves and its own
+    number of iterations kept."""
     from mobslim.config.matsim import MatsimConfig
 
     text = source.read_text(encoding="utf-8")
@@ -192,13 +206,20 @@ def write_config(source: Path, target: Path, sample: float, plans: Path, files: 
     if marker not in text:
         raise ValueError("Open Berlin config: no scoringParameters to add activity params to.")
     text = text.replace(marker, marker + "\n" + activity_params(types), 1)
+    if java:
+        sets = "".join(f'<parameterset type="strategysettings"><param name="strategyName" value="{n}"/>'
+                       f'<param name="subpopulation" value="{sub}"/><param name="weight" value="{w}"/>'
+                       f"</parameterset>" for sub, n, w in JAVA_STRATEGIES)
+        text = text.replace('<module name="replanning">', '<module name="replanning">' + sets, 1)
     staged = target.with_name("config.source.xml")
     staged.write_text(text, encoding="utf-8")
     cfg = MatsimConfig.load(staged)
     for module in DROP_MODULES:
-        cfg.drop_module(module)
+        if not (java and module == "replanningAnnealer"):
+            cfg.drop_module(module)
     for param in DROP_QSIM:
-        cfg.drop("qsim", param)
+        if not (java and param == "trafficDynamics"):
+            cfg.drop("qsim", param)
     cfg.set("network", "inputNetworkFile", str(files / "network.xml.gz"))
     cfg.set("plans", "inputPlansFile", str(plans))
     cfg.drop("plans", "removingUnnecessaryPlanAttributes")
@@ -208,7 +229,10 @@ def write_config(source: Path, target: Path, sample: float, plans: Path, files: 
     cfg.set("facilities", "inputFacilitiesFile", str(files / "facilities.xml.gz"))
     cfg.set("qsim", "flowCapacityFactor", sample)
     cfg.set("qsim", "storageCapacityFactor", sample)
-    cfg.set("controller", "lastIteration", 0)
+    if not java:
+        cfg.set("controller", "lastIteration", 0)
+    else:
+        cfg.set("scoring", "writeExperiencedPlans", "true")
     cfg.set("controller", "outputDirectory", str(target.parent / "output"))
     cfg.set("controller", "overwriteFiles", "deleteDirectoryIfExists")
     cfg.set("vspExperimental", "vspDefaultsCheckingLevel", "ignore")
@@ -216,12 +240,13 @@ def write_config(source: Path, target: Path, sample: float, plans: Path, files: 
     staged.unlink()
 
 
-def prepare(out: Path, sample: str, d: Path) -> Path:
-    """Case inputs in ``d``: ``plans.xml.gz`` (selected plans) and ``config.xml``."""
+def prepare(out: Path, sample: str, d: Path, java: bool = False) -> Path:
+    """Case inputs in ``d``: ``plans.xml.gz`` (selected plans) and ``config.xml``
+    (``java``: see :func:`write_config`)."""
     files = download(out, sample)
     d.mkdir(parents=True, exist_ok=True)
     plans = d / "plans.xml.gz"
     types = selected_plans(files / f"plans-{sample}.xml.gz", plans)
     cfg = d / "config.xml"
-    write_config(files / "config.xml", cfg, SAMPLES[_size(sample)], plans, files, types)
+    write_config(files / "config.xml", cfg, SAMPLES[_size(sample)], plans, files, types, java)
     return cfg
